@@ -35,6 +35,28 @@ def _wanted_pages(idx_row: np.ndarray, page_size: int) -> set[int]:
     return set((valid // page_size).tolist()) if valid.size else set()
 
 
+def _causal_admit(gpu: set[int], prev_wanted: set[int], budget: int) -> set[int]:
+    """Admit previous-step demand into the GPU set under ``budget`` (LRU-ish).
+
+    Preference order: pages in ``prev_wanted`` first, then keep existing GPU
+    pages, truncated to ``budget``. Independent of the current oracle demand.
+    """
+    if budget <= 0:
+        return set()
+    kept: list[int] = []
+    for p in prev_wanted:
+        if p not in kept:
+            kept.append(p)
+        if len(kept) >= budget:
+            return set(kept)
+    for p in gpu:
+        if p not in kept:
+            kept.append(p)
+        if len(kept) >= budget:
+            break
+    return set(kept[:budget])
+
+
 def evaluate_run(run_dir: Path, budget: int, page_size: int, seed: int = 0) -> dict:
     data = np.load(run_dir / "log.npz")
     topk_idx = data["topk_idx"]  # [S,L,H,K]
@@ -53,16 +75,22 @@ def evaluate_run(run_dir: Path, budget: int, page_size: int, seed: int = 0) -> d
     kmin_all = np.load(run_dir / "kmin.npz") if has_quest else None
     kmax_all = np.load(run_dir / "kmax.npz") if (run_dir / "kmax.npz").exists() else None
 
+    # Causal GPU residency: evolve with previous-step demand (LRU admit under
+    # ``budget``). Never seed the resident set from the current oracle wanted.
     prev_wanted = [[set() for _ in range(heads)] for _ in range(layers)]
+    gpu_resident = [[set() for _ in range(heads)] for _ in range(layers)]
     for t in range(steps):
         for layer in range(layers):
             for head in range(heads):
                 wanted = _wanted_pages(topk_idx[t, layer, head], page_size)
-                # treat all pages seen so far as CPU-eligible except a fake GPU set
-                all_pages = set(range(int(np.max(topk_idx[t, layer, head] // page_size)) + 1))
-                gpu = set(list(wanted)[: max(1, len(wanted) // 2)]) if wanted else set()
+                idx_row = topk_idx[t, layer, head]
+                valid = idx_row[idx_row >= 0]
+                n_pages = int(np.max(valid // page_size)) + 1 if valid.size else 0
+                all_pages = set(range(n_pages))
+                gpu = gpu_resident[layer][head]
                 cpu = all_pages - gpu
                 if not cpu:
+                    prev_wanted[layer][head] = wanted
                     continue
                 results = [
                     detect_random(cpu, budget, rng),
@@ -90,6 +118,8 @@ def evaluate_run(run_dir: Path, budget: int, page_size: int, seed: int = 0) -> d
                     bucket["page_precision"].append(metrics["page_precision"])
                     bucket["latency_s"].append(det.latency_s)
                     bucket["summary_bytes"].append(det.summary_bytes)
+                # After scoring, admit this step's demand for t+1 (never used above).
+                gpu_resident[layer][head] = _causal_admit(gpu, wanted, budget)
                 prev_wanted[layer][head] = wanted
 
     summary = {}

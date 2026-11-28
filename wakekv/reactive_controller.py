@@ -192,6 +192,63 @@ class ReactiveController:
         self._commit(ev)
         return ev
 
+    def on_unit_physical(
+        self,
+        unit: int,
+        wanted_pages: set[int],
+        physically_available: set[int],
+    ) -> StepEvent:
+        """Like ``on_unit_lru``, but only admit pages that are physically on GPU.
+
+        Used by the runtime adapter: a transfer may fail under the pool cap,
+        so a wanted CPU page must stay in the reservoir and count as a miss
+        rather than becoming logically resident without a successful H2D.
+        """
+        step = self._require_step()
+        ev = StepEvent()
+        resident = self._resident[unit]
+        reservoir = self._reservoir[unit]
+        destroyed = self._destroyed[unit]
+
+        for p in wanted_pages:
+            self.stats.total_wanted += 1
+            if p in physically_available:
+                if p in reservoir:
+                    ev.fetches.add(p)
+                    ev.n_misses += 1
+                    reservoir.discard(p)
+                elif p in destroyed:
+                    destroyed.discard(p)
+                resident[p] = step
+            elif p in destroyed:
+                ev.n_misses += 1
+            elif p in reservoir:
+                # Transfer did not move it; stay on CPU.
+                ev.n_misses += 1
+            elif p in resident:
+                # Controller/pool desync: not physically present.
+                ev.n_misses += 1
+                del resident[p]
+                reservoir.add(p)
+            else:
+                # First-touch that never landed in the pool.
+                ev.n_misses += 1
+
+        if step % self.rerank_interval == 0 and len(resident) > self.budget:
+            self.stats.rerank_steps += 1
+            excess = len(resident) - self.budget
+            oldest = sorted(resident.keys(), key=resident.__getitem__)[:excess]
+            for p in oldest:
+                del resident[p]
+                ev.evictions.add(p)
+                if self.demotion == "evict":
+                    destroyed.add(p)
+                else:
+                    reservoir.add(p)
+
+        self._commit(ev)
+        return ev
+
     # ------------------------------------------------------ explicit entry
     def on_unit_explicit(self, unit: int, desired_set: set[int]) -> StepEvent:
         """Shim entry point. Caller passes the exact set that should be

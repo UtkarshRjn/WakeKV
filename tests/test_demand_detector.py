@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.util
+from pathlib import Path
+
 import numpy as np
 
 from wakekv.demand_detector import (
@@ -13,6 +16,15 @@ from wakekv.demand_detector import (
     score_selection,
     update_key_extrema,
 )
+
+
+def _load_analyze_detectors():
+    path = Path(__file__).resolve().parents[1] / "scripts/attention/analyze_detectors.py"
+    spec = importlib.util.spec_from_file_location("analyze_detectors", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def test_quest_score_upper_bounds_dot():
@@ -54,3 +66,29 @@ def test_random_respects_budget():
     rng = np.random.default_rng(0)
     det = detect_random(set(range(20)), budget=3, rng=rng)
     assert len(det.selected) == 3
+
+
+def test_causal_admit_ignores_future_demand():
+    mod = _load_analyze_detectors()
+    gpu = {0, 1}
+    # Prefer previous wanted {2, 3}; do not keep stale GPU pages above budget.
+    out = mod._causal_admit(gpu, prev_wanted={2, 3}, budget=2)
+    assert out == {2, 3}
+
+
+def test_detector_eval_gpu_not_seeded_from_current_wanted(tmp_path):
+    """GPU residency must not be half of the current oracle demand.
+
+    Oracle-seeded GPU would park half of wanted on-device, so the CPU set
+    would only contain the other half and oracle recall would be 0.5 even
+    with budget covering all demand. Causal start leaves GPU empty.
+    """
+    mod = _load_analyze_detectors()
+    topk = np.full((1, 1, 1, 4), -1, dtype=np.int64)
+    topk[0, 0, 0] = np.array([0, 16, 32, 48])  # pages 0,1,2,3 with page_size=16
+    run = tmp_path / "r0"
+    run.mkdir()
+    np.savez(run / "log.npz", topk_idx=topk)
+    summary = mod.evaluate_run(run, budget=4, page_size=16, seed=0)
+    assert summary["oracle_top64"]["page_recall"] == 1.0
+    assert summary["oracle_top64"]["n"] == 1
