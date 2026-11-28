@@ -6,6 +6,12 @@ CPU-resident pages from the current query and key summaries, then the
 
 Logical residency in the controller is updated only for pages that are
 actually in the physical ``KvPool`` after transfers (and first-touch admits).
+
+Production throughput/accuracy numbers still come from the FlexiCache
+config shim (``wakekv.flexicache_shim``): zero dense heads + rerank
+cadence. This adapter is the detector+pool prototype and is not yet
+wired into the FlexiCache attention path; do not treat pressure-sweep
+``reactive`` cells as exercising ``WakeKVRuntime``.
 """
 
 from __future__ import annotations
