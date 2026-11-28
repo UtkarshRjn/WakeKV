@@ -14,11 +14,13 @@ Prefill runs WITHOUT attention output (the full [T, T] map would not fit);
 the last prompt token's forward doubles as the step-0 / prefill-baseline
 attention row.
 
-Quest detector inputs (optional):
+Quest detector inputs (optional, opt-in via ``record_detector_inputs``):
 - post-RoPE query vectors per step (``query.npy``)
-- per-step page key extrema (``kmin.npz`` / ``kmax.npz`` with shape
-  ``[S, P, D]``), computed from keys available at that step only — never
-  from the final cache after generation finishes
+- compact causal page extrema shared across GQA query heads:
+  completed pages once (``kmin_done.npz``) plus open-page history
+  (``kmin_open.npy`` ``[S,L,H_kv,D]``). Host memory is
+  ``O(L·H_kv·P·d + S·L·H_kv·d)``, not ``O(S·L·H_q·P·d)``.
+  Prefer short trajectories for Quest; disable on long CoT.
 """
 
 from __future__ import annotations
@@ -49,8 +51,8 @@ class RunLog:
     query: np.ndarray | None = None  # float16 [S, L, H, D] post-RoPE
     gen_token_ids: list[int] = field(default_factory=list)
     meta: dict = field(default_factory=dict)
-    # page -> (kmin, kmax) per (layer, head); each array is [S, P, D] causal
-    key_extrema: dict[str, tuple[np.ndarray, np.ndarray]] | None = None
+    # Compact causal extrema (completed pages once + open-page history).
+    compact_extrema: CompactKeyExtrema | None = None
 
     def save(self, out_dir: str | Path) -> Path:
         out = Path(out_dir)
@@ -70,13 +72,14 @@ class RunLog:
         if self.query is not None:
             np.save(out / "query.npy", self.query)
             self.meta["has_query"] = True
-        if self.key_extrema:
-            kmin = {k: v[0] for k, v in self.key_extrema.items()}
-            kmax = {k: v[1] for k, v in self.key_extrema.items()}
-            np.savez_compressed(out / "kmin.npz", **kmin)
-            np.savez_compressed(out / "kmax.npz", **kmax)
+        if self.compact_extrema is not None:
+            self.compact_extrema.save(out)
             self.meta["has_key_extrema"] = True
-            self.meta["key_extrema_layout"] = "per_step_SPD"  # [S, P, D]
+            self.meta["key_extrema_layout"] = "completed_plus_open"
+            self.meta["key_extrema_note"] = (
+                "Completed pages stored once per KV head; open page is [S,L,H_kv,D]. "
+                "Not O(S·L·H_q·P·d) padded history."
+            )
         (out / "meta.json").write_text(json.dumps(self.meta, indent=2))
         return out
 
@@ -217,41 +220,150 @@ def verify_query_key_attention(
             )
 
 
-def _pad_step_extrema(
-    steps: list[np.ndarray], p_max: int, fill: float
-) -> np.ndarray:
-    """Stack variable-length [P_t, D] arrays into [S, P_max, D]."""
-    if not steps:
-        raise ValueError("no extrema steps")
-    d = steps[0].shape[-1]
-    out = np.full((len(steps), p_max, d), fill, dtype=np.float32)
-    for t, arr in enumerate(steps):
-        out[t, : arr.shape[0]] = arr
-    return out
+@dataclass
+class CompactKeyExtrema:
+    """Causal page extrema without O(S·L·H_q·P·d) host materialization.
+
+    Storage:
+    - completed pages once, keyed by physical KV head (GQA-shared)
+    - open (growing) page extrema only, shape ``[S, L, H_kv, D]``
+
+    Host memory is ``O(L·H_kv·P·d + S·L·H_kv·d)``, not ``O(S·L·H_q·P·d)``.
+    """
+
+    page_size: int
+    n_layers: int
+    n_kv_heads: int
+    head_dim: int
+    # done_kmin[layer][kv][page] = [D]
+    done_kmin: list[list[dict[int, np.ndarray]]] = field(default_factory=list)
+    done_kmax: list[list[dict[int, np.ndarray]]] = field(default_factory=list)
+    open_kmin: list[np.ndarray] = field(default_factory=list)  # each [L, H_kv, D]
+    open_kmax: list[np.ndarray] = field(default_factory=list)
+    open_page: list[int] = field(default_factory=list)  # -1 if ctx % page_size == 0
+
+    @classmethod
+    def create(
+        cls, page_size: int, n_layers: int, n_kv_heads: int, head_dim: int
+    ) -> CompactKeyExtrema:
+        return cls(
+            page_size=page_size,
+            n_layers=n_layers,
+            n_kv_heads=n_kv_heads,
+            head_dim=head_dim,
+            done_kmin=[[{} for _ in range(n_kv_heads)] for _ in range(n_layers)],
+            done_kmax=[[{} for _ in range(n_kv_heads)] for _ in range(n_layers)],
+        )
+
+    def observe(self, past, ctx: int) -> None:
+        """Record extrema from ``keys[:, :ctx]`` only (no future tokens)."""
+        ps = self.page_size
+        n_complete = ctx // ps
+        open_p = -1 if ctx % ps == 0 else n_complete
+        open_min = np.full(
+            (self.n_layers, self.n_kv_heads, self.head_dim), np.nan, dtype=np.float32
+        )
+        open_max = np.full_like(open_min, np.nan)
+        for layer in range(self.n_layers):
+            keys = _keys_from_past(past, layer).float().cpu().numpy()
+            if keys.shape[1] < ctx:
+                raise RuntimeError(
+                    f"key cache shorter than ctx: layer={layer} T={keys.shape[1]} ctx={ctx}"
+                )
+            for kv in range(self.n_kv_heads):
+                kmin, kmax = page_key_extrema(keys[kv, :ctx], ps)
+                for p in range(n_complete):
+                    if p not in self.done_kmin[layer][kv]:
+                        self.done_kmin[layer][kv][p] = kmin[p].astype(np.float32, copy=True)
+                        self.done_kmax[layer][kv][p] = kmax[p].astype(np.float32, copy=True)
+                if open_p >= 0:
+                    open_min[layer, kv] = kmin[open_p]
+                    open_max[layer, kv] = kmax[open_p]
+        self.open_kmin.append(open_min)
+        self.open_kmax.append(open_max)
+        self.open_page.append(open_p)
+
+    def save(self, out: Path) -> None:
+        p_max = 0
+        for layer in self.done_kmin:
+            for kv_map in layer:
+                if kv_map:
+                    p_max = max(p_max, max(kv_map) + 1)
+        done_min: dict[str, np.ndarray] = {}
+        done_max: dict[str, np.ndarray] = {}
+        for layer in range(self.n_layers):
+            for kv in range(self.n_kv_heads):
+                key = f"l{layer}_kv{kv}"
+                km = np.full((p_max, self.head_dim), np.nan, dtype=np.float32)
+                kx = np.full((p_max, self.head_dim), np.nan, dtype=np.float32)
+                for p, vec in self.done_kmin[layer][kv].items():
+                    km[p] = vec
+                    kx[p] = self.done_kmax[layer][kv][p]
+                done_min[key] = km
+                done_max[key] = kx
+        np.savez_compressed(out / "kmin_done.npz", **done_min)
+        np.savez_compressed(out / "kmax_done.npz", **done_max)
+        np.save(out / "kmin_open.npy", np.stack(self.open_kmin))
+        np.save(out / "kmax_open.npy", np.stack(self.open_kmax))
+        np.save(out / "open_page.npy", np.array(self.open_page, dtype=np.int32))
+        # Compatibility aliases so older tooling sees extrema are present.
+        # Prefer completed_plus_open files; do not write O(S·P·D) kmin.npz.
 
 
-def _key_extrema_at_ctx(
-    past,
-    ctx: int,
-    page_size: int,
-    n_layers: int,
-    n_q_heads: int,
-    n_kv_heads: int,
-) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """Causal page extrema from ``keys[:, :ctx]`` only (no future tokens)."""
-    group = n_q_heads // n_kv_heads
-    out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for layer in range(n_layers):
-        keys = _keys_from_past(past, layer).float().cpu().numpy()  # [n_kv, T, D]
-        if keys.shape[1] < ctx:
-            raise RuntimeError(
-                f"key cache shorter than ctx: layer={layer} T={keys.shape[1]} ctx={ctx}"
-            )
-        for kv in range(n_kv_heads):
-            kmin, kmax = page_key_extrema(keys[kv, :ctx], page_size)
-            for qh in range(kv * group, (kv + 1) * group):
-                out[f"l{layer}_h{qh}"] = (kmin, kmax)
-    return out
+def load_compact_key_extrema(run_dir: Path) -> dict:
+    """Load compact extrema into host arrays once (no per-access decompress)."""
+    run_dir = Path(run_dir)
+    required = (
+        "kmin_done.npz",
+        "kmax_done.npz",
+        "kmin_open.npy",
+        "kmax_open.npy",
+        "open_page.npy",
+    )
+    if not all((run_dir / f).exists() for f in required):
+        return {}
+    done_min_f = np.load(run_dir / "kmin_done.npz")
+    done_max_f = np.load(run_dir / "kmax_done.npz")
+    # Materialize once — NpzFile would re-decompress on every key access.
+    done_min = {k: done_min_f[k] for k in done_min_f.files}
+    done_max = {k: done_max_f[k] for k in done_max_f.files}
+    done_min_f.close()
+    done_max_f.close()
+    return {
+        "layout": "completed_plus_open",
+        "done_min": done_min,
+        "done_max": done_max,
+        "open_min": np.load(run_dir / "kmin_open.npy"),
+        "open_max": np.load(run_dir / "kmax_open.npy"),
+        "open_page": np.load(run_dir / "open_page.npy"),
+    }
+
+
+def lookup_page_extrema(
+    compact: dict,
+    t: int,
+    layer: int,
+    kv_head: int,
+    page: int,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Causal (kmin, kmax) for one page at step ``t``, or None if unavailable."""
+    key = f"l{layer}_kv{kv_head}"
+    open_p = int(compact["open_page"][t])
+    if page == open_p:
+        km = compact["open_min"][t, layer, kv_head]
+        kx = compact["open_max"][t, layer, kv_head]
+        if not (np.isfinite(km).all() and np.isfinite(kx).all()):
+            return None
+        return km, kx
+    done_min = compact["done_min"].get(key)
+    done_max = compact["done_max"].get(key)
+    if done_min is None or page >= done_min.shape[0]:
+        return None
+    km = done_min[page]
+    kx = done_max[page]
+    if not (np.isfinite(km).all() and np.isfinite(kx).all()):
+        return None
+    return km, kx
 
 
 class _PostRopeQueryCapture:
@@ -369,11 +481,15 @@ def run_instrumented_generation(
 
     When ``page_size > 0``, also logs ``page_max``. When
     ``record_detector_inputs`` is true (default: same as ``page_size > 0``),
-    writes per-step post-RoPE queries and **per-step** page key extrema
-    (causal in ``ctx`` — no future-token leakage on the growing page).
+    writes post-RoPE queries and compact causal page key extrema
+    (completed pages once + open-page history; shared across GQA).
+
+    Detector logging is opt-in: default ``record_detector_inputs`` follows
+    the caller. Prefer short trajectories for Quest; use
+    ``--no-record-detector-inputs`` on long CoT runs.
     """
     if record_detector_inputs is None:
-        record_detector_inputs = page_size > 0
+        record_detector_inputs = False
     if record_detector_inputs and page_size <= 0:
         raise ValueError("record_detector_inputs requires page_size > 0")
 
@@ -405,9 +521,7 @@ def run_instrumented_generation(
     steps_needle, steps_copy = [], []
     steps_page: list[np.ndarray] = []
     steps_query: list[np.ndarray] = []
-    # per head-key: list of [P_t, D] arrays across steps
-    steps_kmin: dict[str, list[np.ndarray]] = {}
-    steps_kmax: dict[str, list[np.ndarray]] = {}
+    compact: CompactKeyExtrema | None = None
     gen_ids: list[int] = []
     eos_ids = set(
         cfg.eos_token_id if isinstance(cfg.eos_token_id, list) else [cfg.eos_token_id]
@@ -416,6 +530,7 @@ def run_instrumented_generation(
     q_capture: _PostRopeQueryCapture | None = None
     if record_detector_inputs:
         q_capture = _PostRopeQueryCapture(model)
+        compact = CompactKeyExtrema.create(page_size, n_layers, n_kv, head_dim)
 
     verify_every = os.environ.get("WAKEKV_VERIFY_QUEST", "").strip() in ("1", "true", "yes")
 
@@ -443,16 +558,11 @@ def run_instrumented_generation(
                 steps_page.append(
                     page_max_from_row(att, page_size).cpu().numpy().astype(np.float16)
                 )
-            if q_capture is not None:
+            if q_capture is not None and compact is not None:
                 q_np = q_capture.queries_numpy(n_layers, n_heads, head_dim)
                 steps_query.append(q_np)
-                # Causal extrema from keys available now (prefix length = ctx).
-                step_ext = _key_extrema_at_ctx(
-                    past, ctx, page_size, n_layers, n_heads, n_kv
-                )
-                for key, (km, kx) in step_ext.items():
-                    steps_kmin.setdefault(key, []).append(km)
-                    steps_kmax.setdefault(key, []).append(kx)
+                # Causal extrema: seal completed pages once; record open page only.
+                compact.observe(past, ctx)
                 # Numerical check: post-RoPE q·k must match model attention.
                 if step_i == 0 or verify_every:
                     for layer in range(n_layers):
@@ -501,17 +611,7 @@ def run_instrumented_generation(
         if q_capture is not None:
             q_capture.close()
 
-    key_extrema = None
-    query = None
-    if record_detector_inputs and steps_query:
-        query = np.stack(steps_query)
-        p_max = max(arr.shape[0] for seq in steps_kmin.values() for arr in seq)
-        key_extrema = {}
-        for key in steps_kmin:
-            key_extrema[key] = (
-                _pad_step_extrema(steps_kmin[key], p_max, np.inf),
-                _pad_step_extrema(steps_kmax[key], p_max, -np.inf),
-            )
+    query = np.stack(steps_query) if steps_query else None
 
     log_meta = {
         "prompt_len": prompt_len,
@@ -528,7 +628,7 @@ def run_instrumented_generation(
         "prefill_chunk": prefill_chunk,
         "record_detector_inputs": record_detector_inputs,
         "query_rope": "post_rope" if record_detector_inputs else None,
-        "key_extrema_layout": "per_step_SPD" if record_detector_inputs else None,
+        "key_extrema_layout": "completed_plus_open" if compact is not None else None,
         **(meta or {}),
     }
     page_max = None
@@ -548,7 +648,7 @@ def run_instrumented_generation(
         copy_paste=np.stack(steps_copy) if steps_copy else None,
         page_max=page_max,
         query=query,
-        key_extrema=key_extrema,
+        compact_extrema=compact,
         gen_token_ids=gen_ids,
         meta=log_meta,
     )

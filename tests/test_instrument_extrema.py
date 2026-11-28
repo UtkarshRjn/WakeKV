@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
-from wakekv.instrument import page_key_extrema, verify_query_key_attention
+from wakekv.instrument import (
+    CompactKeyExtrema,
+    load_compact_key_extrema,
+    lookup_page_extrema,
+    page_key_extrema,
+    verify_query_key_attention,
+)
 
 
 def test_page_key_extrema_per_page_minmax():
@@ -82,3 +89,58 @@ def test_verify_query_key_attention_rejects_unrotated_mismatch():
         att[h] = torch.softmax(scores, dim=-1)
     with pytest.raises(RuntimeError, match="does not match model attention"):
         verify_query_key_attention(q_wrong, k, att, n_q, n_kv)
+
+
+class _FakePast:
+    """Minimal past cache: key_cache[layer] = [B, n_kv, T, D]."""
+
+    def __init__(self, keys: torch.Tensor):
+        self.key_cache = [keys]
+
+
+def test_compact_extrema_open_page_differs_until_complete(tmp_path: Path):
+    """Growing-page extrema change; completed pages freeze."""
+    page_size, d, n_kv = 4, 2, 1
+    # 6 tokens → page0 complete (4), page1 open (2)
+    keys = torch.tensor(
+        [[[  # batch 0, kv 0
+            [1.0, 0.0],
+            [2.0, -1.0],
+            [0.5, 3.0],
+            [-2.0, 4.0],
+            [10.0, 10.0],
+            [0.0, -10.0],
+        ]]],
+        dtype=torch.float32,
+    )
+    past = _FakePast(keys)
+    ext = CompactKeyExtrema.create(page_size, n_layers=1, n_kv_heads=n_kv, head_dim=d)
+    ext.observe(past, ctx=6)
+    assert ext.open_page[0] == 1
+    assert 0 in ext.done_kmin[0][0]
+    assert 1 not in ext.done_kmin[0][0]
+    np.testing.assert_allclose(ext.done_kmin[0][0][0], [-2.0, -1.0])
+    np.testing.assert_allclose(ext.open_kmin[0][0, 0], [0.0, -10.0])
+
+    # Later tokens on page 1 must not rewrite page 0.
+    keys2 = torch.cat(
+        [keys, torch.tensor([[[[5.0, 5.0], [6.0, 6.0]]]], dtype=torch.float32)], dim=2
+    )
+    ext.observe(_FakePast(keys2), ctx=8)  # page1 now complete
+    assert ext.open_page[1] == -1
+    assert 1 in ext.done_kmin[0][0]
+    np.testing.assert_allclose(ext.done_kmin[0][0][0], [-2.0, -1.0])  # unchanged
+
+    out = tmp_path / "run"
+    out.mkdir()
+    ext.save(out)
+    loaded = load_compact_key_extrema(out)
+    assert loaded["layout"] == "completed_plus_open"
+    # Step 0 open page lookup
+    pair = lookup_page_extrema(loaded, t=0, layer=0, kv_head=0, page=1)
+    assert pair is not None
+    np.testing.assert_allclose(pair[0], [0.0, -10.0])
+    # Completed page from done store
+    pair0 = lookup_page_extrema(loaded, t=0, layer=0, kv_head=0, page=0)
+    assert pair0 is not None
+    np.testing.assert_allclose(pair0[0], [-2.0, -1.0])

@@ -49,11 +49,15 @@ def main() -> None:
                          "Use float32 for bf16-native models (e.g. DeepSeek-R1-Distill) on "
                          "pre-Ampere GPUs, where fp16 overflows to NaN.")
     ap.add_argument("--page-size", type=int, default=16,
-                    help="Page size for page_max + Quest key extrema (0 disables).")
-    ap.add_argument("--record-detector-inputs", action=argparse.BooleanOptionalAction,
-                    default=True,
-                    help="Save query.npy and kmin/kmax.npz for Quest bakeoff "
-                         "(requires --page-size > 0).")
+                    help="Page size for page_max (and Quest extrema when recording).")
+    ap.add_argument(
+        "--record-detector-inputs",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Opt-in: save post-RoPE query.npy + compact key extrema for Quest. "
+             "Use on short trajectories only. For long CoT leave off "
+             "(--no-record-detector-inputs is the default).",
+    )
     args = ap.parse_args()
 
     if args.dtype == "auto":

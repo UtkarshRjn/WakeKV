@@ -8,14 +8,15 @@ end-to-end causal policy evaluation.
 CPU candidates are all pages in the current context (``ctx_len``), minus the
 GPU set — not the max attended index.
 
-When a log provides page_max and topk_idx only, temporal detectors and
-oracle are scored. Quest / centroid need query and key extrema arrays
-(``query.npy``, ``kmin.npz``, ``kmax.npz``) written by instrumentation with
-``page_size > 0`` / ``record_detector_inputs=True``.
+Quest / centroid need ``query.npy`` plus compact extrema
+(``kmin_done.npz``, ``kmax_done.npz``, ``kmin_open.npy``, ``kmax_open.npy``,
+``open_page.npy``) from instrumentation with ``--record-detector-inputs``.
 
-Key extrema must be per-step ``[S, P, D]`` (causal in ``ctx_len``). Legacy
-final-only ``[P, D]`` arrays leak future tokens on the growing page and are
-rejected.
+Legacy final-only ``kmin.npz`` ``[P,D]`` and dense per-step ``[S,P,D]`` layouts
+are rejected (future leakage / unbounded host memory).
+
+Camera-ready: run Quest on a small set of short trajectories with
+``--record-detector-inputs``; use ``--no-record-detector-inputs`` for long CoT.
 
   python scripts/attention/analyze_detectors.py runs/<model>/<task> --budget 16
 """
@@ -40,6 +41,7 @@ from wakekv.demand_detector import (
     detect_random,
     score_selection,
 )
+from wakekv.instrument import load_compact_key_extrema, lookup_page_extrema
 
 
 def _wanted_pages(idx_row: np.ndarray, page_size: int) -> set[int]:
@@ -74,8 +76,8 @@ def evaluate_run(run_dir: Path, budget: int, page_size: int, seed: int = 0) -> d
     topk_idx = data["topk_idx"]  # [S,L,H,K]
     if "ctx_len" not in data.files:
         raise ValueError(f"{run_dir}/log.npz missing ctx_len; re-log with current instrumentation")
-    ctx_len = data["ctx_len"]  # [S]
-    page_max = data["page_max"] if "page_max" in data.files else None
+    ctx_len = np.asarray(data["ctx_len"])  # load once
+    page_max = np.asarray(data["page_max"]) if "page_max" in data.files else None
     steps, layers, heads, _ = topk_idx.shape
     rng = np.random.default_rng(seed)
     totals = {
@@ -85,10 +87,26 @@ def evaluate_run(run_dir: Path, budget: int, page_size: int, seed: int = 0) -> d
             "key_centroid", "quest", "oracle_top64",
         )
     }
-    has_quest = (run_dir / "kmin.npz").exists() and (run_dir / "query.npy").exists()
+
+    meta_path = run_dir / "meta.json"
+    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+    n_kv = int(meta.get("n_kv_heads", heads))
+    if heads % n_kv != 0:
+        raise ValueError(f"n_q_heads={heads} not divisible by n_kv_heads={n_kv}")
+    group = heads // n_kv
+
+    has_query = (run_dir / "query.npy").exists()
+    compact = load_compact_key_extrema(run_dir) if has_query else {}
+    has_quest = bool(has_query and compact)
+    if has_query and not compact:
+        # Fail loudly on legacy layouts that either leak futures or blow memory.
+        if (run_dir / "kmin.npz").exists():
+            raise ValueError(
+                f"{run_dir} has legacy kmin.npz; re-log with completed_plus_open "
+                "extrema (kmin_done.npz + kmin_open.npy). Dense [S,P,D] and "
+                "final-only [P,D] layouts are not supported."
+            )
     query = np.load(run_dir / "query.npy") if has_quest else None  # [S,L,H,D]
-    kmin_all = np.load(run_dir / "kmin.npz") if has_quest else None
-    kmax_all = np.load(run_dir / "kmax.npz") if (run_dir / "kmax.npz").exists() else None
 
     # Causal GPU residency: evolve with previous-step demand (LRU admit under
     # ``budget``). Never seed the resident set from the current oracle wanted.
@@ -117,29 +135,16 @@ def evaluate_run(run_dir: Path, budget: int, page_size: int, seed: int = 0) -> d
                     )
                 if has_quest and query is not None and t < query.shape[0]:
                     q = query[t, layer, head]
-                    key = f"l{layer}_h{head}"
-                    if kmin_all is not None and key in kmin_all.files:
-                        km = kmin_all[key]
-                        kx = kmax_all[key]
-                        if km.ndim != 3 or kx.ndim != 3:
-                            raise ValueError(
-                                f"{run_dir} key extrema for {key} have shape "
-                                f"{km.shape}; need per-step [S,P,D]. Re-log with "
-                                "current instrumentation (final-only extrema leak "
-                                "future tokens on the growing page)."
-                            )
-                        # Causal slice at step t; only pages present in ctx.
-                        kmin = {
-                            p: km[t, p]
-                            for p in cpu
-                            if p < km.shape[1] and np.isfinite(km[t, p]).all()
-                        }
-                        kmax = {
-                            p: kx[t, p]
-                            for p in cpu
-                            if p < kx.shape[1] and np.isfinite(kx[t, p]).all()
-                        }
-                        cents = {p: 0.5 * (kmin[p] + kmax[p]) for p in kmin if p in kmax}
+                    kv = head // group
+                    kmin: dict[int, np.ndarray] = {}
+                    kmax: dict[int, np.ndarray] = {}
+                    for p in cpu:
+                        pair = lookup_page_extrema(compact, t, layer, kv, p)
+                        if pair is None:
+                            continue
+                        kmin[p], kmax[p] = pair
+                    if kmin:
+                        cents = {p: 0.5 * (kmin[p] + kmax[p]) for p in kmin}
                         results.append(detect_quest(q, kmin, kmax, cpu, budget))
                         results.append(detect_centroid(q, cents, cpu, budget))
                 for det in results:
