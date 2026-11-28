@@ -113,13 +113,16 @@ def attention_mass_retained(
             unit = layer_i * n_heads + head
             mass = row[head]
             total += float(mass.sum())
+            covered = torch.zeros(ctx, dtype=torch.bool)
             for page in controller.resident_pages(unit):
                 start = page * page_size
                 end = min(ctx, start + page_size)
                 if start < ctx:
+                    covered[start:end] = True
                     kept += float(mass[start:end].sum())
-            # query token always visible
-            kept += float(mass[-1])
+            # query token always visible; count only if not already in a page
+            if not covered[-1]:
+                kept += float(mass[-1])
     return kept / total if total > 0 else 1.0
 
 
@@ -221,16 +224,22 @@ def generate(
             )
         ctrl.begin_step(ctrl.stats.steps)
         if mode == "frozen":
+            # Match simulate_frozen: unstable keep full KV; stable keep a fixed
+            # set and only reshuffle on refresh (no per-step LRU eviction).
             step = ctrl.stats.steps
             for unit, pages in enumerate(wanted):
                 if unit in unstable:
-                    # Keep everything ever demanded for unstable heads.
                     for p in pages:
                         ctrl._resident[unit][p] = step
                     ctrl.stats.total_wanted += len(pages)
                 else:
-                    ctrl.on_unit_lru(unit, pages)
+                    res = ctrl._resident[unit]
                     for p in pages:
+                        ctrl.stats.total_wanted += 1
+                        if p in res:
+                            res[p] = step
+                        else:
+                            ctrl.stats.total_misses += 1
                         window_demand[unit][p] = window_demand[unit].get(p, 0) + 1
             if (step + 1) % frozen_refresh == 0:
                 for unit in range(n_units):
@@ -239,7 +248,15 @@ def generate(
                     top = sorted(
                         window_demand[unit], key=window_demand[unit].get, reverse=True
                     )[:budget]
-                    ctrl._resident[unit] = {p: step for p in top}
+                    old = set(ctrl._resident[unit])
+                    new_res = {p: step for p in top}
+                    for p in old - set(new_res):
+                        ctrl._reservoir[unit].add(p)
+                        ctrl.stats.total_evictions += 1
+                    for p in set(new_res) - old:
+                        ctrl._reservoir[unit].discard(p)
+                        ctrl.stats.total_fetches += 1
+                    ctrl._resident[unit] = new_res
                     window_demand[unit] = {}
         elif mode == "full":
             for unit, pages in enumerate(wanted):

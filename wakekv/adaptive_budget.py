@@ -45,24 +45,17 @@ class AdaptiveAllocator:
 
     def _normalize(self) -> None:
         self.budgets = [max(self.min_per_head, int(b)) for b in self.budgets]
-        total = sum(self.budgets)
-        if total == self.total_budget:
+        # Floor every head, then distribute the remaining budget by priority.
+        floor = self.min_per_head
+        self.budgets = [floor] * self.n_units
+        remaining = self.total_budget - floor * self.n_units
+        if remaining <= 0:
             return
-        # fix remainder on highest-signal heads
-        order = sorted(
-            range(self.n_units),
-            key=lambda u: self._priority(u),
-            reverse=(total < self.total_budget),
-        )
+        order = sorted(range(self.n_units), key=self._priority, reverse=True)
         i = 0
-        while total != self.total_budget and i < self.n_units * 4:
-            u = order[i % self.n_units]
-            if total < self.total_budget:
-                self.budgets[u] += 1
-                total += 1
-            elif self.budgets[u] > self.min_per_head:
-                self.budgets[u] -= 1
-                total -= 1
+        while remaining > 0:
+            self.budgets[order[i % self.n_units]] += 1
+            remaining -= 1
             i += 1
 
     def _priority(self, u: int) -> float:

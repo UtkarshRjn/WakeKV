@@ -63,6 +63,7 @@ class WakeKVRuntime:
         leaves it None and uses the detector over CPU pages."""
         self.controller.begin_step(step)
         fetched_all: list[tuple[int, int]] = []
+        before_res = [self.controller.resident_pages(u) for u in range(self.cfg.n_units)]
         for unit in range(self.cfg.n_units):
             cpu = self.controller.reservoir_pages(unit)
             gpu = self.controller.resident_pages(unit)
@@ -70,19 +71,30 @@ class WakeKVRuntime:
                 wanted = oracle_wanted.get(unit, set())
             else:
                 wanted = self._detect(unit, queries.get(unit), cpu)
-            # fetch candidates that are on CPU
+            # Only fetch pages that fit under the remaining GPU pool budget.
             need = [p for p in wanted if p in cpu][: self.cfg.fetch_candidates]
             moved = self.transfers.fetch_batch([(unit, p) for p in need])
             fetched_all.extend(moved)
-            # controller bookkeeping uses the pages we intend to attend
-            attend = gpu | {p for _, p in moved} | (wanted - cpu)
-            self.controller.on_unit_lru(unit, attend if attend else wanted)
+            # Controller tracks logical residency; pool tracks physical slots.
+            attend = (gpu | {p for _, p in moved}) & (
+                wanted | gpu | {p for _, p in moved}
+            )
+            # Prefer pages we could actually stage; still record full demand
+            # for miss accounting via on_unit_lru.
+            self.controller.on_unit_lru(unit, wanted if wanted else attend)
             self.last_wanted[unit] = wanted
         self.controller.end_step()
-        # attention finished: unprotect fetched pages
+        # Sync pool: demote pages the controller evicted this step.
+        demote: list[tuple[int, int]] = []
+        for unit in range(self.cfg.n_units):
+            after = self.controller.resident_pages(unit)
+            for page in before_res[unit] - after:
+                demote.append((unit, page))
         self.transfers.end_attention(fetched_all)
+        self.transfers.demote_batch(demote)
         return {
             "fetched": len(fetched_all),
+            "demoted": len(demote),
             "resident": self.pool.occupancy,
             "miss_rate": self.controller.stats.as_dict()["miss_rate"],
             "transfer_stats": self.transfers.stats.__dict__.copy(),

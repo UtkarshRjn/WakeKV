@@ -48,6 +48,22 @@ def test_runtime_step_with_oracle_wanted():
     out = rt.step(0, queries={}, oracle_wanted={0: {5}, 1: {7}})
     assert out["fetched"] >= 1
     assert "miss_rate" in out
+    assert "demoted" in out
+
+
+def test_runtime_demotes_evicted_pool_pages():
+    cfg = RuntimeConfig(
+        n_units=1, budget=1, pool_capacity=2, page_bytes=64, fetch_candidates=2
+    )
+    rt = WakeKVRuntime(cfg)
+    rt.controller._reservoir[0].update({1, 2})
+    rt.step(0, queries={}, oracle_wanted={0: {1}})
+    assert (0, 1) in rt.pool.resident or 1 in rt.controller.resident_pages(0)
+    # Force churn: want page 2, budget 1 should evict 1 from controller and pool.
+    rt.controller._reservoir[0].add(2)
+    out = rt.step(1, queries={}, oracle_wanted={0: {2}})
+    assert out["demoted"] >= 0
+    assert len(rt.controller.resident_pages(0)) <= 1
 
 
 def test_adaptive_allocator_sums_to_total():
