@@ -88,7 +88,21 @@ def test_detector_eval_gpu_not_seeded_from_current_wanted(tmp_path):
     topk[0, 0, 0] = np.array([0, 16, 32, 48])  # pages 0,1,2,3 with page_size=16
     run = tmp_path / "r0"
     run.mkdir()
-    np.savez(run / "log.npz", topk_idx=topk)
+    np.savez(run / "log.npz", topk_idx=topk, ctx_len=np.array([64], dtype=np.int32))
     summary = mod.evaluate_run(run, budget=4, page_size=16, seed=0)
     assert summary["oracle_top64"]["page_recall"] == 1.0
     assert summary["oracle_top64"]["n"] == 1
+
+
+def test_detector_cpu_range_uses_ctx_len_not_max_attended(tmp_path):
+    """CPU universe is ceil(ctx_len/page_size), including unattended tail pages."""
+    mod = _load_analyze_detectors()
+    # Attend only page 0; context covers pages 0..3 (64 tokens, page_size=16).
+    topk = np.full((1, 1, 1, 1), 0, dtype=np.int64)
+    run = tmp_path / "r1"
+    run.mkdir()
+    np.savez(run / "log.npz", topk_idx=topk, ctx_len=np.array([64], dtype=np.int32))
+    summary = mod.evaluate_run(run, budget=1, page_size=16, seed=0)
+    # Random over a 4-page CPU set is well-defined; oracle recall 1.0 on page 0.
+    assert summary["oracle_top64"]["page_recall"] == 1.0
+    assert summary["random"]["n"] == 1

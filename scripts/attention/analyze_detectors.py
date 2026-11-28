@@ -1,9 +1,17 @@
 #!/usr/bin/env python
-"""Offline bakeoff of demand detectors on synthetic or logged page stats.
+"""Offline bakeoff of demand detectors on logged page stats.
+
+This is a controlled offline detector study: a shared causal GPU set evolves
+from previous-step oracle demand under a fixed budget. It is not an
+end-to-end causal policy evaluation.
+
+CPU candidates are all pages in the current context (``ctx_len``), minus the
+GPU set — not the max attended index.
 
 When a log provides page_max and topk_idx only, temporal detectors and
 oracle are scored. Quest / centroid need query and key extrema arrays
-(``query.npy``, ``kmin.npz``, ``kmax.npz``) next to the run.
+(``query.npy``, ``kmin.npz``, ``kmax.npz``) written by instrumentation with
+``page_size > 0`` / ``record_detector_inputs=True``.
 
   python scripts/attention/analyze_detectors.py runs/<model>/<task> --budget 16
 """
@@ -60,6 +68,9 @@ def _causal_admit(gpu: set[int], prev_wanted: set[int], budget: int) -> set[int]
 def evaluate_run(run_dir: Path, budget: int, page_size: int, seed: int = 0) -> dict:
     data = np.load(run_dir / "log.npz")
     topk_idx = data["topk_idx"]  # [S,L,H,K]
+    if "ctx_len" not in data.files:
+        raise ValueError(f"{run_dir}/log.npz missing ctx_len; re-log with current instrumentation")
+    ctx_len = data["ctx_len"]  # [S]
     page_max = data["page_max"] if "page_max" in data.files else None
     steps, layers, heads, _ = topk_idx.shape
     rng = np.random.default_rng(seed)
@@ -77,16 +88,15 @@ def evaluate_run(run_dir: Path, budget: int, page_size: int, seed: int = 0) -> d
 
     # Causal GPU residency: evolve with previous-step demand (LRU admit under
     # ``budget``). Never seed the resident set from the current oracle wanted.
+    # Shared residency + oracle-driven admits ⇒ offline detector study, not E2E.
     prev_wanted = [[set() for _ in range(heads)] for _ in range(layers)]
     gpu_resident = [[set() for _ in range(heads)] for _ in range(layers)]
     for t in range(steps):
+        n_pages = max(1, (int(ctx_len[t]) + page_size - 1) // page_size)
+        all_pages = set(range(n_pages))
         for layer in range(layers):
             for head in range(heads):
                 wanted = _wanted_pages(topk_idx[t, layer, head], page_size)
-                idx_row = topk_idx[t, layer, head]
-                valid = idx_row[idx_row >= 0]
-                n_pages = int(np.max(valid // page_size)) + 1 if valid.size else 0
-                all_pages = set(range(n_pages))
                 gpu = gpu_resident[layer][head]
                 cpu = all_pages - gpu
                 if not cpu:

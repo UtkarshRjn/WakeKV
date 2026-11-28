@@ -136,6 +136,117 @@ def page_max_from_row(att: torch.Tensor, page_size: int) -> torch.Tensor:
     return att.view(*att.shape[:-1], n_pages, page_size).amax(dim=-1)
 
 
+def _iter_decoder_layers(model):
+    """Yield decoder layers for Llama / Mistral / Qwen-style HF models."""
+    base = getattr(model, "model", model)
+    if hasattr(base, "layers"):
+        return list(base.layers)
+    if hasattr(base, "decoder") and hasattr(base.decoder, "layers"):
+        return list(base.decoder.layers)
+    raise AttributeError("cannot find decoder layers on model")
+
+
+def _install_q_proj_hooks(model) -> tuple[dict[int, torch.Tensor], list]:
+    """Capture each layer's ``q_proj`` output for the current forward."""
+    captured: dict[int, torch.Tensor] = {}
+    handles = []
+    for i, layer in enumerate(_iter_decoder_layers(model)):
+        attn = layer.self_attn
+        if not hasattr(attn, "q_proj"):
+            continue
+
+        def _make(li: int):
+            def hook(_mod, _inp, out):
+                captured[li] = out.detach()
+
+            return hook
+
+        handles.append(attn.q_proj.register_forward_hook(_make(i)))
+    return captured, handles
+
+
+def _rope_query(
+    attn, q_flat: torch.Tensor, position: int, n_heads: int, head_dim: int
+) -> torch.Tensor:
+    """Reshape ``q_proj`` out to [H, D] and apply RoPE at ``position`` when possible."""
+    # q_flat: [B, T, H*D] or [B, T, H, D]
+    if q_flat.dim() == 4:
+        q = q_flat[0, -1]  # [H, D]
+    else:
+        q = q_flat[0, -1].view(n_heads, head_dim)
+    q = q.unsqueeze(0).unsqueeze(2)  # [1, H, 1, D]
+    rotary = getattr(attn, "rotary_emb", None)
+    if rotary is None:
+        return q[0, :, 0, :]
+    try:
+        # Build a dummy key of matching shape for rotary APIs that need it.
+        pos = torch.tensor([[position]], device=q.device)
+        # HF variants: rotary_emb(x, position_ids=...) or (cos, sin) = rotary_emb(x, seq_len)
+        try:
+            cos, sin = rotary(q, position_ids=pos)
+        except TypeError:
+            cos, sin = rotary(q, seq_len=position + 1)
+            cos = cos[:, :, position : position + 1, :]
+            sin = sin[:, :, position : position + 1, :]
+        # apply_rotary_pos_emb from transformers
+        try:
+            from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
+        except Exception:
+            from transformers.models.mistral.modeling_mistral import (  # type: ignore
+                apply_rotary_pos_emb,
+            )
+        q_rot, _ = apply_rotary_pos_emb(q, q, cos, sin)
+        return q_rot[0, :, 0, :]
+    except Exception:
+        return q[0, :, 0, :]
+
+
+def _queries_from_hooks(
+    model, captured: dict[int, torch.Tensor], position: int, n_heads: int, head_dim: int
+) -> np.ndarray:
+    """Stack hooked q_proj outputs into [L, H, D] float16 (RoPE applied when possible)."""
+    layers = _iter_decoder_layers(model)
+    out = np.zeros((len(layers), n_heads, head_dim), dtype=np.float16)
+    for i, layer in enumerate(layers):
+        if i not in captured:
+            continue
+        q = _rope_query(layer.self_attn, captured[i], position, n_heads, head_dim)
+        out[i] = q.float().cpu().numpy().astype(np.float16)
+    return out
+
+
+def _keys_from_past(past, layer: int) -> torch.Tensor:
+    """Return keys [n_kv_heads, seq, head_dim] for ``layer``."""
+    if hasattr(past, "key_cache") and past.key_cache:
+        k = past.key_cache[layer]
+    elif hasattr(past, "layers"):
+        layer_cache = past.layers[layer]
+        k = layer_cache.keys if hasattr(layer_cache, "keys") else layer_cache[0]
+    else:
+        k = past[layer][0]
+    # [B, n_kv, seq, d] → [n_kv, seq, d]
+    return k[0]
+
+
+def _key_extrema_from_past(
+    past,
+    page_size: int,
+    n_layers: int,
+    n_q_heads: int,
+    n_kv_heads: int,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Per query-head page kmin/kmax, keyed ``l{layer}_h{head}`` (GQA shares KV)."""
+    group = n_q_heads // n_kv_heads
+    out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    for layer in range(n_layers):
+        keys = _keys_from_past(past, layer).float().cpu().numpy()  # [n_kv, T, D]
+        for kv in range(n_kv_heads):
+            kmin, kmax = page_key_extrema(keys[kv], page_size)
+            for qh in range(kv * group, (kv + 1) * group):
+                out[f"l{layer}_h{qh}"] = (kmin, kmax)
+    return out
+
+
 @torch.no_grad()
 def run_instrumented_generation(
     model,
@@ -149,7 +260,19 @@ def run_instrumented_generation(
     meta: dict | None = None,
     prefill_chunk: int = 512,
     page_size: int = 0,
+    record_detector_inputs: bool | None = None,
 ) -> RunLog:
+    """Greedy decode with top-k attention logging.
+
+    When ``page_size > 0``, also logs ``page_max``. When
+    ``record_detector_inputs`` is true (default: same as ``page_size > 0``),
+    writes per-step query vectors and final page key extrema for Quest.
+    """
+    if record_detector_inputs is None:
+        record_detector_inputs = page_size > 0
+    if record_detector_inputs and page_size <= 0:
+        raise ValueError("record_detector_inputs requires page_size > 0")
+
     device = next(model.parameters()).device
     enc = tokenizer(prompt_text, return_tensors="pt", add_special_tokens=True)
     input_ids = enc["input_ids"].to(device)
@@ -162,6 +285,8 @@ def run_instrumented_generation(
     cfg = model.config
     n_layers = cfg.num_hidden_layers
     n_heads = cfg.num_attention_heads
+    n_kv = getattr(cfg, "num_key_value_heads", n_heads)
+    head_dim = getattr(cfg, "head_dim", cfg.hidden_size // n_heads)
 
     # Prefill everything except the last prompt token, no attention output.
     # Call the base model (no LM head) so we don't materialize full-sequence
@@ -175,70 +300,93 @@ def run_instrumented_generation(
     steps_idx, steps_val, steps_ctx = [], [], []
     steps_needle, steps_copy = [], []
     steps_page: list[np.ndarray] = []
+    steps_query: list[np.ndarray] = []
     gen_ids: list[int] = []
     eos_ids = set(
         cfg.eos_token_id if isinstance(cfg.eos_token_id, list) else [cfg.eos_token_id]
     )
 
-    for _ in range(max_new_tokens):
-        out = model(cur, past_key_values=past, use_cache=True, output_attentions=True)
-        past = out.past_key_values
-        # att: [L, H, ctx] for the single current query position
-        att = torch.stack([a[0, :, 0, :] for a in out.attentions]).float()
-        ctx = att.shape[-1]
-        k = min(topk, ctx)
-        val, idx = torch.topk(att, k, dim=-1)
-        if k < topk:
-            pad = topk - k
-            idx = torch.nn.functional.pad(idx, (0, pad), value=-1)
-            val = torch.nn.functional.pad(val, (0, pad), value=0.0)
-        next_tok = int(out.logits[0, -1].argmax())
+    q_captured: dict[int, torch.Tensor] = {}
+    q_handles: list = []
+    if record_detector_inputs:
+        q_captured, q_handles = _install_q_proj_hooks(model)
 
-        steps_idx.append(idx.cpu().numpy().astype(np.int32))
-        steps_val.append(val.cpu().numpy().astype(np.float16))
-        steps_ctx.append(ctx)
-        if page_size:
-            steps_page.append(
-                page_max_from_row(att, page_size).cpu().numpy().astype(np.float16)
-            )
+    try:
+        for _ in range(max_new_tokens):
+            if record_detector_inputs:
+                q_captured.clear()
+            out = model(cur, past_key_values=past, use_cache=True, output_attentions=True)
+            past = out.past_key_values
+            # att: [L, H, ctx] for the single current query position
+            att = torch.stack([a[0, :, 0, :] for a in out.attentions]).float()
+            ctx = att.shape[-1]
+            k = min(topk, ctx)
+            val, idx = torch.topk(att, k, dim=-1)
+            if k < topk:
+                pad = topk - k
+                idx = torch.nn.functional.pad(idx, (0, pad), value=-1)
+                val = torch.nn.functional.pad(val, (0, pad), value=0.0)
+            next_tok = int(out.logits[0, -1].argmax())
 
-        if needle_span is not None:
-            s, e = needle_span
-            # Needle score = needle mass / non-sink, non-local mass
-            # (2602.11162 Eq. 2). The sink/local exclusions must never remove
-            # needle mass itself, or denom collapses when the needle overlaps
-            # the local window — which happens for CoT (needle = the question
-            # at the start) while the context is still short, blowing the ratio
-            # past 1 (to ~1e5). Excluding the needle span from sink/local keeps
-            # the ratio in [0, 1] and is a no-op for NIAH, where the needle is
-            # disjoint from both regions.
-            pos = torch.arange(ctx, device=att.device)
-            needle_m = (pos >= s) & (pos < e)
-            sink_m = (pos < min(sink_tokens, ctx)) & ~needle_m
-            local_m = (pos >= max(0, ctx - local_window)) & ~needle_m
-            needle_mass = att[..., needle_m].sum(-1)
-            denom = (att.sum(-1) - att[..., sink_m].sum(-1)
-                     - att[..., local_m].sum(-1)).clamp_min(1e-6)
-            steps_needle.append((needle_mass / denom).cpu().numpy().astype(np.float32))
-            argmax_pos = att.argmax(-1)  # [L, H]
-            in_needle = (argmax_pos >= s) & (argmax_pos < e)
-            tok_lookup = torch.tensor(full_tokens[:ctx], device=argmax_pos.device)
-            attended_tok = tok_lookup[argmax_pos]
-            steps_copy.append(
-                (in_needle & (attended_tok == next_tok)).cpu().numpy()
-            )
+            steps_idx.append(idx.cpu().numpy().astype(np.int32))
+            steps_val.append(val.cpu().numpy().astype(np.float16))
+            steps_ctx.append(ctx)
+            if page_size:
+                steps_page.append(
+                    page_max_from_row(att, page_size).cpu().numpy().astype(np.float16)
+                )
+            if record_detector_inputs:
+                steps_query.append(
+                    _queries_from_hooks(model, q_captured, ctx - 1, n_heads, head_dim)
+                )
 
-        gen_ids.append(next_tok)
-        full_tokens.append(next_tok)
-        if next_tok in eos_ids:
-            break
-        cur = torch.tensor([[next_tok]], device=device)
+            if needle_span is not None:
+                s, e = needle_span
+                # Needle score = needle mass / non-sink, non-local mass
+                # (2602.11162 Eq. 2). The sink/local exclusions must never remove
+                # needle mass itself, or denom collapses when the needle overlaps
+                # the local window — which happens for CoT (needle = the question
+                # at the start) while the context is still short, blowing the ratio
+                # past 1 (to ~1e5). Excluding the needle span from sink/local keeps
+                # the ratio in [0, 1] and is a no-op for NIAH, where the needle is
+                # disjoint from both regions.
+                pos = torch.arange(ctx, device=att.device)
+                needle_m = (pos >= s) & (pos < e)
+                sink_m = (pos < min(sink_tokens, ctx)) & ~needle_m
+                local_m = (pos >= max(0, ctx - local_window)) & ~needle_m
+                needle_mass = att[..., needle_m].sum(-1)
+                denom = (att.sum(-1) - att[..., sink_m].sum(-1)
+                         - att[..., local_m].sum(-1)).clamp_min(1e-6)
+                steps_needle.append((needle_mass / denom).cpu().numpy().astype(np.float32))
+                argmax_pos = att.argmax(-1)  # [L, H]
+                in_needle = (argmax_pos >= s) & (argmax_pos < e)
+                tok_lookup = torch.tensor(full_tokens[:ctx], device=argmax_pos.device)
+                attended_tok = tok_lookup[argmax_pos]
+                steps_copy.append(
+                    (in_needle & (attended_tok == next_tok)).cpu().numpy()
+                )
+
+            gen_ids.append(next_tok)
+            full_tokens.append(next_tok)
+            if next_tok in eos_ids:
+                break
+            cur = torch.tensor([[next_tok]], device=device)
+    finally:
+        for h in q_handles:
+            h.remove()
+
+    key_extrema = None
+    query = None
+    if record_detector_inputs and past is not None:
+        key_extrema = _key_extrema_from_past(past, page_size, n_layers, n_heads, n_kv)
+        query = np.stack(steps_query) if steps_query else None
 
     log_meta = {
         "prompt_len": prompt_len,
         "n_layers": n_layers,
         "n_heads": n_heads,
-        "n_kv_heads": getattr(cfg, "num_key_value_heads", n_heads),
+        "n_kv_heads": n_kv,
+        "head_dim": head_dim,
         "topk": topk,
         "sink_tokens": sink_tokens,
         "local_window": local_window,
@@ -246,6 +394,7 @@ def run_instrumented_generation(
         "generated_text": tokenizer.decode(gen_ids),
         "page_size": page_size or None,
         "prefill_chunk": prefill_chunk,
+        "record_detector_inputs": record_detector_inputs,
         **(meta or {}),
     }
     page_max = None
@@ -264,6 +413,8 @@ def run_instrumented_generation(
         needle_score=np.stack(steps_needle) if steps_needle else None,
         copy_paste=np.stack(steps_copy) if steps_copy else None,
         page_max=page_max,
+        query=query,
+        key_extrema=key_extrema,
         gen_token_ids=gen_ids,
         meta=log_meta,
     )

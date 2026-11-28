@@ -5,8 +5,10 @@ from __future__ import annotations
 from wakekv.physical_residency import (
     PhysicalSimStats,
     aggregate_stream_to_physical,
+    average_physical_stats,
     kv_bytes,
     matched_memory_wins,
+    matched_memory_wins_per_trajectory,
     query_to_kv_map,
     simulate_physical,
 )
@@ -92,3 +94,32 @@ def test_matched_memory_wins_interpolates_not_nearest():
     assert out["losses"] == 0
     assert abs(out["details"][0]["challenger_miss"] - 0.25) < 1e-9
     assert out["details"][0]["outcome"] == "win"
+
+
+def test_average_physical_stats_before_matched_memory():
+    # Two trajectories at the same budgets; averaging first must not mix
+    # peaks across budgets into one frontier the way flat.extend(sts) did.
+    traj_a = [
+        _fake_row("frozen", 4, 100, 0.40),
+        _fake_row("reactive", 2, 50, 0.50),
+        _fake_row("reactive", 8, 150, 0.10),
+    ]
+    traj_b = [
+        _fake_row("frozen", 4, 200, 0.20),
+        _fake_row("reactive", 2, 150, 0.30),
+        _fake_row("reactive", 8, 250, 0.05),
+    ]
+    by_key: dict = {}
+    for rows in (traj_a, traj_b):
+        for r in rows:
+            by_key.setdefault((r.policy, r.budget), []).append(r)
+    averaged = [average_physical_stats(sts) for sts in by_key.values()]
+    # Mean frozen peak pages = 150; reactive frontier at 100 and 200 → miss 0.175.
+    out = matched_memory_wins(averaged, "frozen", "reactive")
+    assert out["wins"] + out["ties"] + out["losses"] + out["skipped"] == 1
+    frozen = next(r for r in averaged if r.policy == "frozen")
+    assert frozen.peak_resident_pages == 150
+
+    per = matched_memory_wins_per_trajectory([traj_a, traj_b], "frozen", "reactive")
+    assert per["n_trajectories"] == 2
+    assert per["wins"] + per["ties"] + per["losses"] + per["skipped"] >= 2

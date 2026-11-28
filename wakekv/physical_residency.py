@@ -257,12 +257,68 @@ def _interp_miss_at_bytes(
     return None
 
 
+def average_physical_stats(rows: list[PhysicalSimStats]) -> PhysicalSimStats:
+    """Mean miss rate / memory over trajectories that share policy and budget.
+
+    Builds one operating point so matched-memory interpolation is not polluted
+    by mixing per-trajectory peaks from different workloads into one frontier.
+    """
+    if not rows:
+        raise ValueError("average_physical_stats requires at least one row")
+    pol = rows[0].policy
+    budget = rows[0].budget
+    if any(r.policy != pol or r.budget != budget for r in rows):
+        raise ValueError("all rows must share policy and budget")
+    mean_miss = float(np.mean([r.logical.miss_rate for r in rows]))
+    mean_pages = float(np.mean([r.mean_resident_pages for r in rows]))
+    peak_pages = int(round(float(np.mean([r.peak_resident_pages for r in rows]))))
+    total_accesses = 1000
+    misses = int(round(mean_miss * total_accesses))
+    logical = SimStats(
+        policy=pol,
+        budget=budget,
+        steps=int(np.mean([r.logical.steps for r in rows])),
+        total_accesses=total_accesses,
+        misses=misses,
+        fetches=int(round(float(np.mean([r.logical.fetches for r in rows])))),
+        stall_steps=int(round(float(np.mean([r.logical.stall_steps for r in rows])))),
+        resident_page_steps=int(round(mean_pages * max(1, rows[0].logical.steps))),
+        peak_resident_pages=peak_pages,
+    )
+    r0 = rows[0]
+    return PhysicalSimStats(
+        policy=pol,
+        budget=budget,
+        logical=logical,
+        n_physical_units=r0.n_physical_units,
+        page_tokens=r0.page_tokens,
+        head_dim=r0.head_dim,
+        dtype_bytes=r0.dtype_bytes,
+        compulsory_admissions=int(
+            round(float(np.mean([r.compulsory_admissions for r in rows])))
+        ),
+        reloads=int(round(float(np.mean([r.reloads for r in rows])))),
+        peak_pages_before_trim=int(
+            round(float(np.mean([r.peak_pages_before_trim for r in rows])))
+        ),
+        peak_reservoir_pages=int(
+            round(float(np.mean([r.peak_reservoir_pages for r in rows])))
+        ),
+        mean_resident_pages=mean_pages,
+        peak_resident_pages=peak_pages,
+    )
+
+
 def matched_memory_wins(
     rows: list[PhysicalSimStats],
     baseline: str = "frozen",
     challenger: str = "reactive",
 ) -> dict:
     """Compare challenger vs baseline at equal peak KV bytes via interpolation.
+
+    ``rows`` must be one operating point per (policy, budget) — typically the
+    output of ``average_physical_stats`` over trajectories. Do not pass raw
+    per-trajectory rows from multiple workloads into a shared frontier.
 
     For each baseline operating point, interpolate the challenger's miss rate
     on its (peak_bytes, miss) frontier at the baseline's peak bytes. Points
@@ -309,4 +365,30 @@ def matched_memory_wins(
         "losses": losses,
         "skipped": skipped,
         "details": details,
+    }
+
+
+def matched_memory_wins_per_trajectory(
+    trajectories: list[list[PhysicalSimStats]],
+    baseline: str = "frozen",
+    challenger: str = "reactive",
+) -> dict:
+    """Compare each trajectory's own frontier, then sum win/tie/loss counts."""
+    wins = ties = losses = skipped = 0
+    details = []
+    for i, rows in enumerate(trajectories):
+        out = matched_memory_wins(rows, baseline, challenger)
+        wins += out["wins"]
+        ties += out["ties"]
+        losses += out["losses"]
+        skipped += out["skipped"]
+        for d in out["details"]:
+            details.append({"trajectory": i, **d})
+    return {
+        "wins": wins,
+        "ties": ties,
+        "losses": losses,
+        "skipped": skipped,
+        "details": details,
+        "n_trajectories": len(trajectories),
     }
