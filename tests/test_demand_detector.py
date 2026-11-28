@@ -6,6 +6,7 @@ import importlib.util
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from wakekv.demand_detector import (
     detect_oracle,
@@ -106,3 +107,19 @@ def test_detector_cpu_range_uses_ctx_len_not_max_attended(tmp_path):
     # Random over a 4-page CPU set is well-defined; oracle recall 1.0 on page 0.
     assert summary["oracle_top64"]["page_recall"] == 1.0
     assert summary["random"]["n"] == 1
+
+
+def test_detector_rejects_legacy_final_only_extrema(tmp_path):
+    """Final-only [P,D] extrema leak future tokens and must not be scored."""
+    mod = _load_analyze_detectors()
+    topk = np.full((2, 1, 1, 1), 0, dtype=np.int64)
+    run = tmp_path / "r2"
+    run.mkdir()
+    np.savez(run / "log.npz", topk_idx=topk, ctx_len=np.array([16, 32], dtype=np.int32))
+    q = np.zeros((2, 1, 1, 4), dtype=np.float16)
+    np.save(run / "query.npy", q)
+    # Legacy layout: [P, D] instead of [S, P, D]
+    np.savez(run / "kmin.npz", **{"l0_h0": np.zeros((2, 4), dtype=np.float32)})
+    np.savez(run / "kmax.npz", **{"l0_h0": np.ones((2, 4), dtype=np.float32)})
+    with pytest.raises(ValueError, match="per-step"):
+        mod.evaluate_run(run, budget=1, page_size=16, seed=0)

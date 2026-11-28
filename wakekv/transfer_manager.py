@@ -9,6 +9,13 @@ Note: the production FlexiCache path still uses the config shim
 (``wakekv.flexicache_shim``), not this TransferManager. This module is the
 standalone runtime-adapter prototype; wire it into FlexiCache attention
 before treating transfer stalls as measured hardware latency.
+
+CUDA caveat: completion events are recorded on the *current* stream at
+``record()`` time. If a bound H2D/D2H callback enqueues work on a different
+stream, synchronizing these events does not prove that transfer finished.
+Pass callbacks that use the default stream, or record/wait on the callback's
+stream, before claiming hardware-accurate stall times. Not required for
+camera-ready numbers that use the FlexiCache shim path only.
 """
 
 from __future__ import annotations
@@ -59,11 +66,15 @@ class TransferManager:
     def pin_host(self, unit: int, page: int, tensor: Any) -> None:
         self.pinned[(unit, page)] = tensor
 
-    def _record_event(self) -> None:
+    def _record_event(self, stream: Any | None = None) -> None:
+        """Record a completion event on ``stream`` (default: current stream)."""
         if self._cuda is None:
             return
         ev = self._cuda.Event()
-        ev.record()
+        if stream is not None:
+            ev.record(stream)
+        else:
+            ev.record()
         self._events.append(ev)
 
     def sync(self) -> None:

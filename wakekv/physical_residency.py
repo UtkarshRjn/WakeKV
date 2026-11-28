@@ -257,11 +257,42 @@ def _interp_miss_at_bytes(
     return None
 
 
-def average_physical_stats(rows: list[PhysicalSimStats]) -> PhysicalSimStats:
+@dataclass
+class AggregateOpPoint:
+    """Floating-point operating point for matched-memory comparisons.
+
+    Avoids re-quantizing mean miss rates through integer ``SimStats`` counters.
+    ``peak_resident_pages`` may be fractional (mean across trajectories).
+    """
+
+    policy: str
+    budget: int | None
+    miss_rate: float
+    mean_resident_pages: float
+    peak_resident_pages: float
+    page_tokens: int
+    head_dim: int
+    dtype_bytes: int = 2
+    compulsory_admissions: float = 0.0
+    reloads: float = 0.0
+    n_physical_units: int = 0
+
+    def peak_kv_bytes(self) -> float:
+        return float(
+            2
+            * self.page_tokens
+            * self.head_dim
+            * self.dtype_bytes
+            * self.peak_resident_pages
+        )
+
+
+def average_physical_stats(rows: list[PhysicalSimStats]) -> AggregateOpPoint:
     """Mean miss rate / memory over trajectories that share policy and budget.
 
-    Builds one operating point so matched-memory interpolation is not polluted
-    by mixing per-trajectory peaks from different workloads into one frontier.
+    Builds one floating-point operating point so matched-memory interpolation
+    is not polluted by mixing per-trajectory peaks, and does not round miss
+    rates through synthetic integer access counts.
     """
     if not rows:
         raise ValueError("average_physical_stats requires at least one row")
@@ -269,48 +300,34 @@ def average_physical_stats(rows: list[PhysicalSimStats]) -> PhysicalSimStats:
     budget = rows[0].budget
     if any(r.policy != pol or r.budget != budget for r in rows):
         raise ValueError("all rows must share policy and budget")
-    mean_miss = float(np.mean([r.logical.miss_rate for r in rows]))
-    mean_pages = float(np.mean([r.mean_resident_pages for r in rows]))
-    peak_pages = int(round(float(np.mean([r.peak_resident_pages for r in rows]))))
-    total_accesses = 1000
-    misses = int(round(mean_miss * total_accesses))
-    logical = SimStats(
-        policy=pol,
-        budget=budget,
-        steps=int(np.mean([r.logical.steps for r in rows])),
-        total_accesses=total_accesses,
-        misses=misses,
-        fetches=int(round(float(np.mean([r.logical.fetches for r in rows])))),
-        stall_steps=int(round(float(np.mean([r.logical.stall_steps for r in rows])))),
-        resident_page_steps=int(round(mean_pages * max(1, rows[0].logical.steps))),
-        peak_resident_pages=peak_pages,
-    )
     r0 = rows[0]
-    return PhysicalSimStats(
+    return AggregateOpPoint(
         policy=pol,
         budget=budget,
-        logical=logical,
-        n_physical_units=r0.n_physical_units,
+        miss_rate=float(np.mean([r.logical.miss_rate for r in rows])),
+        mean_resident_pages=float(np.mean([r.mean_resident_pages for r in rows])),
+        peak_resident_pages=float(np.mean([r.peak_resident_pages for r in rows])),
         page_tokens=r0.page_tokens,
         head_dim=r0.head_dim,
         dtype_bytes=r0.dtype_bytes,
-        compulsory_admissions=int(
-            round(float(np.mean([r.compulsory_admissions for r in rows])))
-        ),
-        reloads=int(round(float(np.mean([r.reloads for r in rows])))),
-        peak_pages_before_trim=int(
-            round(float(np.mean([r.peak_pages_before_trim for r in rows])))
-        ),
-        peak_reservoir_pages=int(
-            round(float(np.mean([r.peak_reservoir_pages for r in rows])))
-        ),
-        mean_resident_pages=mean_pages,
-        peak_resident_pages=peak_pages,
+        compulsory_admissions=float(np.mean([r.compulsory_admissions for r in rows])),
+        reloads=float(np.mean([r.reloads for r in rows])),
+        n_physical_units=r0.n_physical_units,
     )
 
 
+def _op_miss_rate(row: PhysicalSimStats | AggregateOpPoint) -> float:
+    if isinstance(row, AggregateOpPoint):
+        return row.miss_rate
+    return float(row.logical.miss_rate)
+
+
+def _op_peak_bytes(row: PhysicalSimStats | AggregateOpPoint) -> float:
+    return float(row.peak_kv_bytes())
+
+
 def matched_memory_wins(
-    rows: list[PhysicalSimStats],
+    rows: list[PhysicalSimStats | AggregateOpPoint],
     baseline: str = "frozen",
     challenger: str = "reactive",
 ) -> dict:
@@ -326,23 +343,23 @@ def matched_memory_wins(
     """
     base = [r for r in rows if r.policy == baseline]
     chal = [r for r in rows if r.policy == challenger]
-    front = sorted((c.peak_kv_bytes(), c.logical.miss_rate) for c in chal)
+    front = sorted((_op_peak_bytes(c), _op_miss_rate(c)) for c in chal)
     wins = ties = losses = skipped = 0
     details = []
     for b in base:
-        target = float(b.peak_kv_bytes())
+        target = _op_peak_bytes(b)
         chal_miss = _interp_miss_at_bytes(front, target)
         if chal_miss is None:
             skipped += 1
             details.append({
                 "baseline_budget": b.budget,
                 "baseline_bytes": target,
-                "baseline_miss": b.logical.miss_rate,
+                "baseline_miss": _op_miss_rate(b),
                 "challenger_miss": None,
                 "outcome": "skipped_out_of_range",
             })
             continue
-        base_miss = b.logical.miss_rate
+        base_miss = _op_miss_rate(b)
         if chal_miss < base_miss:
             wins += 1
             outcome = "win"

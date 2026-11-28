@@ -13,13 +13,23 @@ each step's [L, H, ctx] tensor is reduced to top-k + scalars immediately.
 Prefill runs WITHOUT attention output (the full [T, T] map would not fit);
 the last prompt token's forward doubles as the step-0 / prefill-baseline
 attention row.
+
+Quest detector inputs (optional):
+- post-RoPE query vectors per step (``query.npy``)
+- per-step page key extrema (``kmin.npz`` / ``kmax.npz`` with shape
+  ``[S, P, D]``), computed from keys available at that step only — never
+  from the final cache after generation finishes
 """
 
 from __future__ import annotations
 
+import importlib
 import json
+import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Callable
 
 import numpy as np
 import torch
@@ -36,10 +46,10 @@ class RunLog:
     copy_paste: np.ndarray | None  # bool [S, L, H]
     page_max: np.ndarray | None = None  # float16 [S, L, H, P], 0 past ctx
     # Optional Phase-3 detector fields (large; written beside log.npz).
-    query: np.ndarray | None = None  # float16 [S, L, H, D]
+    query: np.ndarray | None = None  # float16 [S, L, H, D] post-RoPE
     gen_token_ids: list[int] = field(default_factory=list)
     meta: dict = field(default_factory=dict)
-    # page -> (kmin, kmax) per (layer, head); saved as kmin.npz / kmax.npz
+    # page -> (kmin, kmax) per (layer, head); each array is [S, P, D] causal
     key_extrema: dict[str, tuple[np.ndarray, np.ndarray]] | None = None
 
     def save(self, out_dir: str | Path) -> Path:
@@ -66,12 +76,16 @@ class RunLog:
             np.savez_compressed(out / "kmin.npz", **kmin)
             np.savez_compressed(out / "kmax.npz", **kmax)
             self.meta["has_key_extrema"] = True
+            self.meta["key_extrema_layout"] = "per_step_SPD"  # [S, P, D]
         (out / "meta.json").write_text(json.dumps(self.meta, indent=2))
         return out
 
 
 def page_key_extrema(keys: np.ndarray, page_size: int) -> tuple[np.ndarray, np.ndarray]:
-    """``keys`` [T, D] → dense ``kmin``/``kmax`` [n_pages, D]."""
+    """``keys`` [T, D] → dense ``kmin``/``kmax`` [n_pages, D].
+
+    Uses only the provided prefix of keys (caller must pass ``keys[:ctx]``).
+    """
     t, d = keys.shape
     n_pages = (t + page_size - 1) // page_size
     kmin = np.full((n_pages, d), np.inf, dtype=np.float32)
@@ -146,75 +160,6 @@ def _iter_decoder_layers(model):
     raise AttributeError("cannot find decoder layers on model")
 
 
-def _install_q_proj_hooks(model) -> tuple[dict[int, torch.Tensor], list]:
-    """Capture each layer's ``q_proj`` output for the current forward."""
-    captured: dict[int, torch.Tensor] = {}
-    handles = []
-    for i, layer in enumerate(_iter_decoder_layers(model)):
-        attn = layer.self_attn
-        if not hasattr(attn, "q_proj"):
-            continue
-
-        def _make(li: int):
-            def hook(_mod, _inp, out):
-                captured[li] = out.detach()
-
-            return hook
-
-        handles.append(attn.q_proj.register_forward_hook(_make(i)))
-    return captured, handles
-
-
-def _rope_query(
-    attn, q_flat: torch.Tensor, position: int, n_heads: int, head_dim: int
-) -> torch.Tensor:
-    """Reshape ``q_proj`` out to [H, D] and apply RoPE at ``position`` when possible."""
-    # q_flat: [B, T, H*D] or [B, T, H, D]
-    if q_flat.dim() == 4:
-        q = q_flat[0, -1]  # [H, D]
-    else:
-        q = q_flat[0, -1].view(n_heads, head_dim)
-    q = q.unsqueeze(0).unsqueeze(2)  # [1, H, 1, D]
-    rotary = getattr(attn, "rotary_emb", None)
-    if rotary is None:
-        return q[0, :, 0, :]
-    try:
-        # Build a dummy key of matching shape for rotary APIs that need it.
-        pos = torch.tensor([[position]], device=q.device)
-        # HF variants: rotary_emb(x, position_ids=...) or (cos, sin) = rotary_emb(x, seq_len)
-        try:
-            cos, sin = rotary(q, position_ids=pos)
-        except TypeError:
-            cos, sin = rotary(q, seq_len=position + 1)
-            cos = cos[:, :, position : position + 1, :]
-            sin = sin[:, :, position : position + 1, :]
-        # apply_rotary_pos_emb from transformers
-        try:
-            from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
-        except Exception:
-            from transformers.models.mistral.modeling_mistral import (  # type: ignore
-                apply_rotary_pos_emb,
-            )
-        q_rot, _ = apply_rotary_pos_emb(q, q, cos, sin)
-        return q_rot[0, :, 0, :]
-    except Exception:
-        return q[0, :, 0, :]
-
-
-def _queries_from_hooks(
-    model, captured: dict[int, torch.Tensor], position: int, n_heads: int, head_dim: int
-) -> np.ndarray:
-    """Stack hooked q_proj outputs into [L, H, D] float16 (RoPE applied when possible)."""
-    layers = _iter_decoder_layers(model)
-    out = np.zeros((len(layers), n_heads, head_dim), dtype=np.float16)
-    for i, layer in enumerate(layers):
-        if i not in captured:
-            continue
-        q = _rope_query(layer.self_attn, captured[i], position, n_heads, head_dim)
-        out[i] = q.float().cpu().numpy().astype(np.float16)
-    return out
-
-
 def _keys_from_past(past, layer: int) -> torch.Tensor:
     """Return keys [n_kv_heads, seq, head_dim] for ``layer``."""
     if hasattr(past, "key_cache") and past.key_cache:
@@ -228,23 +173,181 @@ def _keys_from_past(past, layer: int) -> torch.Tensor:
     return k[0]
 
 
-def _key_extrema_from_past(
+def verify_query_key_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    att: torch.Tensor,
+    n_q_heads: int,
+    n_kv_heads: int,
+    *,
+    rtol: float = 5e-2,
+    atol: float = 5e-3,
+) -> None:
+    """Check that post-RoPE ``q``/``k`` reproduce the model's attention row.
+
+    ``q`` is [H_q, D], ``k`` is [H_kv, T, D], ``att`` is [H_q, T] (softmax weights).
+    Raises ``RuntimeError`` on mismatch — never silently accepts incompatible vectors.
+    """
+    if q.shape[0] != n_q_heads or att.shape[0] != n_q_heads:
+        raise RuntimeError(
+            f"query/attention head mismatch: q={tuple(q.shape)} att={tuple(att.shape)} "
+            f"n_q={n_q_heads}"
+        )
+    if k.shape[0] != n_kv_heads:
+        raise RuntimeError(f"key head mismatch: k={tuple(k.shape)} n_kv={n_kv_heads}")
+    if att.shape[-1] != k.shape[1]:
+        raise RuntimeError(
+            f"seq length mismatch: att T={att.shape[-1]} key T={k.shape[1]}"
+        )
+    group = n_q_heads // n_kv_heads
+    scale = 1.0 / math.sqrt(q.shape[-1])
+    qf = q.float()
+    kf = k.float()
+    af = att.float()
+    for h in range(n_q_heads):
+        kv = h // group
+        scores = torch.matmul(qf[h], kf[kv].T) * scale
+        probs = torch.softmax(scores, dim=-1)
+        if not torch.allclose(probs, af[h], rtol=rtol, atol=atol):
+            err = (probs - af[h]).abs().max().item()
+            raise RuntimeError(
+                f"post-RoPE q·k does not match model attention at head {h} "
+                f"(max abs err={err:.4g}). Captured queries are not compatible "
+                f"with cached keys — refusing to record detector inputs."
+            )
+
+
+def _pad_step_extrema(
+    steps: list[np.ndarray], p_max: int, fill: float
+) -> np.ndarray:
+    """Stack variable-length [P_t, D] arrays into [S, P_max, D]."""
+    if not steps:
+        raise ValueError("no extrema steps")
+    d = steps[0].shape[-1]
+    out = np.full((len(steps), p_max, d), fill, dtype=np.float32)
+    for t, arr in enumerate(steps):
+        out[t, : arr.shape[0]] = arr
+    return out
+
+
+def _key_extrema_at_ctx(
     past,
+    ctx: int,
     page_size: int,
     n_layers: int,
     n_q_heads: int,
     n_kv_heads: int,
 ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """Per query-head page kmin/kmax, keyed ``l{layer}_h{head}`` (GQA shares KV)."""
+    """Causal page extrema from ``keys[:, :ctx]`` only (no future tokens)."""
     group = n_q_heads // n_kv_heads
     out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for layer in range(n_layers):
         keys = _keys_from_past(past, layer).float().cpu().numpy()  # [n_kv, T, D]
+        if keys.shape[1] < ctx:
+            raise RuntimeError(
+                f"key cache shorter than ctx: layer={layer} T={keys.shape[1]} ctx={ctx}"
+            )
         for kv in range(n_kv_heads):
-            kmin, kmax = page_key_extrema(keys[kv], page_size)
+            kmin, kmax = page_key_extrema(keys[kv, :ctx], page_size)
             for qh in range(kv * group, (kv + 1) * group):
                 out[f"l{layer}_h{qh}"] = (kmin, kmax)
     return out
+
+
+class _PostRopeQueryCapture:
+    """Capture query states after RoPE via ``apply_rotary_pos_emb`` patches.
+
+    Hooks ``q_proj`` alone are insufficient: cached keys are post-RoPE, so
+    unrotated queries yield invalid Quest scores. Silent fallback is forbidden.
+    """
+
+    def __init__(self, model) -> None:
+        self.captured: dict[int, torch.Tensor] = {}
+        self._layer_stack: list[int] = []
+        self._pre_handles: list[Any] = []
+        self._patched: list[tuple[Any, str, Callable]] = []
+        self._install(model)
+
+    def _install(self, model) -> None:
+        layers = _iter_decoder_layers(model)
+        modules: dict[int, Any] = {}
+        for i, layer in enumerate(layers):
+            attn = layer.self_attn
+            mod = importlib.import_module(attn.__class__.__module__)
+            if not hasattr(mod, "apply_rotary_pos_emb"):
+                raise RuntimeError(
+                    f"{attn.__class__.__module__} has no apply_rotary_pos_emb; "
+                    "cannot capture post-RoPE queries for Quest. Use "
+                    "attn_implementation='eager' on a Llama/Mistral/Qwen-style model."
+                )
+            modules[id(mod)] = mod
+
+            def _pre(li: int):
+                def hook(_m, _args, *_rest):
+                    self._layer_stack.append(li)
+
+                return hook
+
+            def _post(li: int):
+                def hook(_m, _args, _output):
+                    if self._layer_stack and self._layer_stack[-1] == li:
+                        self._layer_stack.pop()
+
+                return hook
+
+            self._pre_handles.append(layer.register_forward_pre_hook(_pre(i)))
+            self._pre_handles.append(layer.register_forward_hook(_post(i)))
+
+        if not modules:
+            raise RuntimeError("no decoder layers found for post-RoPE query capture")
+
+        capture = self
+
+        for mod in modules.values():
+            orig = mod.apply_rotary_pos_emb
+
+            def _make(original: Callable):
+                def patched(q, k, *args, **kwargs):
+                    q_out, k_out = original(q, k, *args, **kwargs)
+                    if capture._layer_stack:
+                        li = capture._layer_stack[-1]
+                        # q_out: [B, H, T, D] — last query position
+                        capture.captured[li] = q_out[0, :, -1, :].detach()
+                    return q_out, k_out
+
+                return patched
+
+            mod.apply_rotary_pos_emb = _make(orig)
+            self._patched.append((mod, "apply_rotary_pos_emb", orig))
+
+    def clear(self) -> None:
+        self.captured.clear()
+        self._layer_stack.clear()
+
+    def queries_numpy(self, n_layers: int, n_heads: int, head_dim: int) -> np.ndarray:
+        out = np.zeros((n_layers, n_heads, head_dim), dtype=np.float16)
+        missing = [i for i in range(n_layers) if i not in self.captured]
+        if missing:
+            raise RuntimeError(
+                f"post-RoPE query missing for layers {missing[:8]}"
+                f"{'...' if len(missing) > 8 else ''}; "
+                "apply_rotary_pos_emb was not called (non-eager attn?)."
+            )
+        for i, q in self.captured.items():
+            if q.shape != (n_heads, head_dim):
+                raise RuntimeError(
+                    f"layer {i}: expected query [{n_heads}, {head_dim}], got {tuple(q.shape)}"
+                )
+            out[i] = q.float().cpu().numpy().astype(np.float16)
+        return out
+
+    def close(self) -> None:
+        for h in self._pre_handles:
+            h.remove()
+        for mod, name, orig in self._patched:
+            setattr(mod, name, orig)
+        self._pre_handles.clear()
+        self._patched.clear()
 
 
 @torch.no_grad()
@@ -266,7 +369,8 @@ def run_instrumented_generation(
 
     When ``page_size > 0``, also logs ``page_max``. When
     ``record_detector_inputs`` is true (default: same as ``page_size > 0``),
-    writes per-step query vectors and final page key extrema for Quest.
+    writes per-step post-RoPE queries and **per-step** page key extrema
+    (causal in ``ctx`` — no future-token leakage on the growing page).
     """
     if record_detector_inputs is None:
         record_detector_inputs = page_size > 0
@@ -301,20 +405,24 @@ def run_instrumented_generation(
     steps_needle, steps_copy = [], []
     steps_page: list[np.ndarray] = []
     steps_query: list[np.ndarray] = []
+    # per head-key: list of [P_t, D] arrays across steps
+    steps_kmin: dict[str, list[np.ndarray]] = {}
+    steps_kmax: dict[str, list[np.ndarray]] = {}
     gen_ids: list[int] = []
     eos_ids = set(
         cfg.eos_token_id if isinstance(cfg.eos_token_id, list) else [cfg.eos_token_id]
     )
 
-    q_captured: dict[int, torch.Tensor] = {}
-    q_handles: list = []
+    q_capture: _PostRopeQueryCapture | None = None
     if record_detector_inputs:
-        q_captured, q_handles = _install_q_proj_hooks(model)
+        q_capture = _PostRopeQueryCapture(model)
+
+    verify_every = os.environ.get("WAKEKV_VERIFY_QUEST", "").strip() in ("1", "true", "yes")
 
     try:
-        for _ in range(max_new_tokens):
-            if record_detector_inputs:
-                q_captured.clear()
+        for step_i in range(max_new_tokens):
+            if q_capture is not None:
+                q_capture.clear()
             out = model(cur, past_key_values=past, use_cache=True, output_attentions=True)
             past = out.past_key_values
             # att: [L, H, ctx] for the single current query position
@@ -335,10 +443,28 @@ def run_instrumented_generation(
                 steps_page.append(
                     page_max_from_row(att, page_size).cpu().numpy().astype(np.float16)
                 )
-            if record_detector_inputs:
-                steps_query.append(
-                    _queries_from_hooks(model, q_captured, ctx - 1, n_heads, head_dim)
+            if q_capture is not None:
+                q_np = q_capture.queries_numpy(n_layers, n_heads, head_dim)
+                steps_query.append(q_np)
+                # Causal extrema from keys available now (prefix length = ctx).
+                step_ext = _key_extrema_at_ctx(
+                    past, ctx, page_size, n_layers, n_heads, n_kv
                 )
+                for key, (km, kx) in step_ext.items():
+                    steps_kmin.setdefault(key, []).append(km)
+                    steps_kmax.setdefault(key, []).append(kx)
+                # Numerical check: post-RoPE q·k must match model attention.
+                if step_i == 0 or verify_every:
+                    for layer in range(n_layers):
+                        keys = _keys_from_past(past, layer)[:, :ctx, :]
+                        q_t = torch.from_numpy(q_np[layer].astype(np.float32))
+                        verify_query_key_attention(
+                            q_t,
+                            keys.float().cpu(),
+                            att[layer].cpu(),
+                            n_heads,
+                            n_kv,
+                        )
 
             if needle_span is not None:
                 s, e = needle_span
@@ -372,14 +498,20 @@ def run_instrumented_generation(
                 break
             cur = torch.tensor([[next_tok]], device=device)
     finally:
-        for h in q_handles:
-            h.remove()
+        if q_capture is not None:
+            q_capture.close()
 
     key_extrema = None
     query = None
-    if record_detector_inputs and past is not None:
-        key_extrema = _key_extrema_from_past(past, page_size, n_layers, n_heads, n_kv)
-        query = np.stack(steps_query) if steps_query else None
+    if record_detector_inputs and steps_query:
+        query = np.stack(steps_query)
+        p_max = max(arr.shape[0] for seq in steps_kmin.values() for arr in seq)
+        key_extrema = {}
+        for key in steps_kmin:
+            key_extrema[key] = (
+                _pad_step_extrema(steps_kmin[key], p_max, np.inf),
+                _pad_step_extrema(steps_kmax[key], p_max, -np.inf),
+            )
 
     log_meta = {
         "prompt_len": prompt_len,
@@ -395,6 +527,8 @@ def run_instrumented_generation(
         "page_size": page_size or None,
         "prefill_chunk": prefill_chunk,
         "record_detector_inputs": record_detector_inputs,
+        "query_rope": "post_rope" if record_detector_inputs else None,
+        "key_extrema_layout": "per_step_SPD" if record_detector_inputs else None,
         **(meta or {}),
     }
     page_max = None

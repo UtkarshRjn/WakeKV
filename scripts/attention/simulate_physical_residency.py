@@ -49,6 +49,9 @@ def main() -> None:
 
     agg: dict[tuple, list] = defaultdict(list)
     per_traj: list[list] = []
+    # Prefer per-run meta head_dim / dtype when present; CLI is the fallback.
+    head_dim = args.head_dim
+    dtype_bytes = args.dtype_bytes
     for rd in run_dirs:
         data = np.load(rd / "log.npz")
         stream, n_units = wanted_stream_from_log(data["topk_idx"], args.page_size)
@@ -56,9 +59,19 @@ def main() -> None:
         n_q = int(data["topk_idx"].shape[2])
         meta_path = rd / "meta.json"
         n_kv = n_q
+        run_head_dim = head_dim
+        run_dtype_bytes = dtype_bytes
         if meta_path.exists():
             meta = json.loads(meta_path.read_text())
             n_kv = int(meta.get("n_kv_heads", n_q))
+            if "head_dim" in meta:
+                run_head_dim = int(meta["head_dim"])
+            if "dtype_bytes" in meta:
+                run_dtype_bytes = int(meta["dtype_bytes"])
+            elif meta.get("dtype") in ("float16", "bfloat16", "fp16", "bf16"):
+                run_dtype_bytes = 2
+            elif meta.get("dtype") in ("float32", "fp32"):
+                run_dtype_bytes = 4
         assert n_units == n_layers * n_q
         traj_rows = []
         for policy in ("full", "frozen", "reactive", "evict"):
@@ -72,8 +85,8 @@ def main() -> None:
                     policy=policy,
                     budget=b,
                     page_tokens=args.page_size,
-                    head_dim=args.head_dim,
-                    dtype_bytes=args.dtype_bytes,
+                    head_dim=run_head_dim,
+                    dtype_bytes=run_dtype_bytes,
                     unstable_frac=args.unstable_frac,
                 )
                 agg[(st.policy, st.budget)].append(st)
@@ -83,7 +96,8 @@ def main() -> None:
     lines = [
         "# Physical (GQA) residency",
         "",
-        f"page_tokens={args.page_size} head_dim={args.head_dim} dtype_bytes={args.dtype_bytes}",
+        f"page_tokens={args.page_size} (head_dim/dtype from meta.json when present; "
+        f"CLI fallback head_dim={args.head_dim} dtype_bytes={args.dtype_bytes})",
         f"trajectories={len(run_dirs)}",
         "",
         "| policy | B | miss | mean pages | peak pages | peak KV bytes | compulsory | reloads |",
@@ -94,7 +108,7 @@ def main() -> None:
         avg = average_physical_stats(sts)
         averaged.append(avg)
         lines.append(
-            f"| {pol} | {b if b is not None else '-'} | {avg.logical.miss_rate:.4f} | "
+            f"| {pol} | {b if b is not None else '-'} | {avg.miss_rate:.6f} | "
             f"{avg.mean_resident_pages:.1f} | {avg.peak_resident_pages:.1f} | "
             f"{avg.peak_kv_bytes():.0f} | {avg.compulsory_admissions:.0f} | "
             f"{avg.reloads:.0f} |"

@@ -13,6 +13,10 @@ oracle are scored. Quest / centroid need query and key extrema arrays
 (``query.npy``, ``kmin.npz``, ``kmax.npz``) written by instrumentation with
 ``page_size > 0`` / ``record_detector_inputs=True``.
 
+Key extrema must be per-step ``[S, P, D]`` (causal in ``ctx_len``). Legacy
+final-only ``[P, D]`` arrays leak future tokens on the growing page and are
+rejected.
+
   python scripts/attention/analyze_detectors.py runs/<model>/<task> --budget 16
 """
 
@@ -115,9 +119,26 @@ def evaluate_run(run_dir: Path, budget: int, page_size: int, seed: int = 0) -> d
                     q = query[t, layer, head]
                     key = f"l{layer}_h{head}"
                     if kmin_all is not None and key in kmin_all.files:
-                        # kmin arrays stored as [P, D] dense
-                        kmin = {p: kmin_all[key][p] for p in cpu if p < kmin_all[key].shape[0]}
-                        kmax = {p: kmax_all[key][p] for p in cpu if p < kmax_all[key].shape[0]}
+                        km = kmin_all[key]
+                        kx = kmax_all[key]
+                        if km.ndim != 3 or kx.ndim != 3:
+                            raise ValueError(
+                                f"{run_dir} key extrema for {key} have shape "
+                                f"{km.shape}; need per-step [S,P,D]. Re-log with "
+                                "current instrumentation (final-only extrema leak "
+                                "future tokens on the growing page)."
+                            )
+                        # Causal slice at step t; only pages present in ctx.
+                        kmin = {
+                            p: km[t, p]
+                            for p in cpu
+                            if p < km.shape[1] and np.isfinite(km[t, p]).all()
+                        }
+                        kmax = {
+                            p: kx[t, p]
+                            for p in cpu
+                            if p < kx.shape[1] and np.isfinite(kx[t, p]).all()
+                        }
                         cents = {p: 0.5 * (kmin[p] + kmax[p]) for p in kmin if p in kmax}
                         results.append(detect_quest(q, kmin, kmax, cpu, budget))
                         results.append(detect_centroid(q, cents, cpu, budget))

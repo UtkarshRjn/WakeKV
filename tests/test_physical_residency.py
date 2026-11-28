@@ -118,8 +118,40 @@ def test_average_physical_stats_before_matched_memory():
     out = matched_memory_wins(averaged, "frozen", "reactive")
     assert out["wins"] + out["ties"] + out["losses"] + out["skipped"] == 1
     frozen = next(r for r in averaged if r.policy == "frozen")
-    assert frozen.peak_resident_pages == 150
+    assert frozen.peak_resident_pages == 150.0
+    # Float miss rates are preserved (not quantized to 1/1000).
+    assert abs(frozen.miss_rate - 0.30) < 1e-12
 
     per = matched_memory_wins_per_trajectory([traj_a, traj_b], "frozen", "reactive")
     assert per["n_trajectories"] == 2
     assert per["wins"] + per["ties"] + per["losses"] + per["skipped"] >= 2
+
+
+def test_aggregate_preserves_fine_miss_rates():
+    # Use large access counts so SimStats can represent 1e-4-scale rates.
+    def fine(miss: float) -> PhysicalSimStats:
+        total = 100_000
+        logical = SimStats(
+            policy="frozen",
+            budget=4,
+            steps=10,
+            total_accesses=total,
+            misses=int(round(miss * total)),
+            fetches=0,
+            stall_steps=0,
+            resident_page_steps=1000,
+            peak_resident_pages=100,
+        )
+        return PhysicalSimStats(
+            policy="frozen",
+            budget=4,
+            logical=logical,
+            n_physical_units=1,
+            page_tokens=16,
+            head_dim=64,
+            mean_resident_pages=100.0,
+            peak_resident_pages=100,
+        )
+
+    avg = average_physical_stats([fine(0.0001), fine(0.0004)])
+    assert abs(avg.miss_rate - 0.00025) < 1e-12
