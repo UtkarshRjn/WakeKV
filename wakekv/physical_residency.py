@@ -243,25 +243,54 @@ def simulate_physical(
     raise ValueError(f"unknown policy {policy!r}")
 
 
+def _interp_miss_at_bytes(
+    front: list[tuple[float, float]], mem: float
+) -> float | None:
+    """Piecewise-linear miss rate on a sorted (bytes, miss) Pareto front."""
+    if not front:
+        return None
+    for (m0, r0), (m1, r1) in zip(front, front[1:]):
+        if m0 <= mem <= m1:
+            if m1 == m0:
+                return r0
+            return r0 + (mem - m0) / (m1 - m0) * (r1 - r0)
+    return None
+
+
 def matched_memory_wins(
     rows: list[PhysicalSimStats],
     baseline: str = "frozen",
     challenger: str = "reactive",
 ) -> dict:
-    """Compare challenger vs baseline at interpolated matched peak KV bytes."""
+    """Compare challenger vs baseline at equal peak KV bytes via interpolation.
+
+    For each baseline operating point, interpolate the challenger's miss rate
+    on its (peak_bytes, miss) frontier at the baseline's peak bytes. Points
+    outside the challenger's memory range are skipped (not nearest-neighbor).
+    """
     base = [r for r in rows if r.policy == baseline]
     chal = [r for r in rows if r.policy == challenger]
-    wins = ties = losses = 0
+    front = sorted((c.peak_kv_bytes(), c.logical.miss_rate) for c in chal)
+    wins = ties = losses = skipped = 0
     details = []
     for b in base:
-        # nearest challenger by peak bytes
-        if not chal:
-            break
-        nearest = min(chal, key=lambda c: abs(c.peak_kv_bytes() - b.peak_kv_bytes()))
-        if nearest.logical.miss_rate < b.logical.miss_rate:
+        target = float(b.peak_kv_bytes())
+        chal_miss = _interp_miss_at_bytes(front, target)
+        if chal_miss is None:
+            skipped += 1
+            details.append({
+                "baseline_budget": b.budget,
+                "baseline_bytes": target,
+                "baseline_miss": b.logical.miss_rate,
+                "challenger_miss": None,
+                "outcome": "skipped_out_of_range",
+            })
+            continue
+        base_miss = b.logical.miss_rate
+        if chal_miss < base_miss:
             wins += 1
             outcome = "win"
-        elif nearest.logical.miss_rate > b.logical.miss_rate:
+        elif chal_miss > base_miss:
             losses += 1
             outcome = "loss"
         else:
@@ -269,11 +298,15 @@ def matched_memory_wins(
             outcome = "tie"
         details.append({
             "baseline_budget": b.budget,
-            "challenger_budget": nearest.budget,
-            "baseline_bytes": b.peak_kv_bytes(),
-            "challenger_bytes": nearest.peak_kv_bytes(),
-            "baseline_miss": b.logical.miss_rate,
-            "challenger_miss": nearest.logical.miss_rate,
+            "baseline_bytes": target,
+            "baseline_miss": base_miss,
+            "challenger_miss": chal_miss,
             "outcome": outcome,
         })
-    return {"wins": wins, "ties": ties, "losses": losses, "details": details}
+    return {
+        "wins": wins,
+        "ties": ties,
+        "losses": losses,
+        "skipped": skipped,
+        "details": details,
+    }

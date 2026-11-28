@@ -75,6 +75,35 @@ def test_adaptive_allocator_sums_to_total():
     assert all(b >= 2 for b in budgets)
 
 
+def test_adaptive_allocator_preserves_weight_order():
+    """High-priority heads must receive strictly more pages than low ones."""
+    alloc = AdaptiveAllocator(3, total_budget=30, min_per_head=1, ema=0.0)
+    # Unit 2: high drift/reloads; unit 0: idle.
+    alloc.observe(0, reuse=1.0, drift=0.0, reloads=0.0, attention_mass=0.0)
+    alloc.observe(1, reuse=0.5, drift=0.3, reloads=1.0, attention_mass=0.2)
+    alloc.observe(2, reuse=0.0, drift=1.0, reloads=5.0, attention_mass=1.0, detector_score=1.0)
+    budgets = alloc.reallocate()
+    assert budgets[2] > budgets[1] > budgets[0]
+    assert sum(budgets) == 30
+
+
+def test_runtime_failed_transfer_not_marked_resident():
+    """Pool exhaustion must not let the controller claim a page is resident."""
+    cfg = RuntimeConfig(
+        n_units=1, budget=4, pool_capacity=1, page_bytes=64, fetch_candidates=4
+    )
+    rt = WakeKVRuntime(cfg)
+    rt.controller._reservoir[0].update({10, 20, 30})
+    out = rt.step(0, queries={}, oracle_wanted={0: {10, 20, 30}})
+    assert out["fetched"] == 1
+    resident = rt.controller.resident_pages(0)
+    assert len(resident) == 1
+    assert resident <= {10, 20, 30}
+    assert all((0, p) in rt.pool.resident for p in resident)
+    # Unfetched wanted pages stay in the reservoir, not the GPU set.
+    assert len(rt.controller.reservoir_pages(0) & {10, 20, 30}) == 2
+
+
 def test_adaptive_controller_runs():
     ctrl = AdaptiveReactiveController(2, total_budget=6)
     for t in range(16):

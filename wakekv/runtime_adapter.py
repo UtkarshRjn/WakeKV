@@ -3,6 +3,9 @@
 At runtime there is no oracle top-64: a ``DemandDetector`` scores
 CPU-resident pages from the current query and key summaries, then the
 ``TransferManager`` moves candidates under the GPU pool cap.
+
+Logical residency in the controller is updated only for pages that are
+actually in the physical ``KvPool`` after transfers (and first-touch admits).
 """
 
 from __future__ import annotations
@@ -53,6 +56,9 @@ class WakeKVRuntime:
         self.kmin.setdefault(unit, {})[page] = kmin
         self.kmax.setdefault(unit, {})[page] = kmax
 
+    def _pool_pages(self, unit: int) -> set[int]:
+        return {p for (u, p) in self.pool.resident if u == unit}
+
     def step(
         self,
         step: int,
@@ -65,31 +71,46 @@ class WakeKVRuntime:
         fetched_all: list[tuple[int, int]] = []
         before_res = [self.controller.resident_pages(u) for u in range(self.cfg.n_units)]
         for unit in range(self.cfg.n_units):
+            # Repair controller/pool desync before scoring.
+            for p in list(self.controller.resident_pages(unit)):
+                if (unit, p) not in self.pool.resident:
+                    del self.controller._resident[unit][p]
+                    self.controller._reservoir[unit].add(p)
+
             cpu = self.controller.reservoir_pages(unit)
             gpu = self.controller.resident_pages(unit)
             if oracle_wanted is not None:
                 wanted = oracle_wanted.get(unit, set())
             else:
                 wanted = self._detect(unit, queries.get(unit), cpu)
-            # Only fetch pages that fit under the remaining GPU pool budget.
+
             need = [p for p in wanted if p in cpu][: self.cfg.fetch_candidates]
             moved = self.transfers.fetch_batch([(unit, p) for p in need])
             fetched_all.extend(moved)
-            # Controller tracks logical residency; pool tracks physical slots.
-            attend = (gpu | {p for _, p in moved}) & (
-                wanted | gpu | {p for _, p in moved}
-            )
-            # Prefer pages we could actually stage; still record full demand
-            # for miss accounting via on_unit_lru.
-            self.controller.on_unit_lru(unit, wanted if wanted else attend)
+
+            # First-touch pages must land in the pool before becoming resident.
+            destroyed = self.controller.destroyed_pages(unit)
+            first = wanted - gpu - cpu - destroyed
+            for p in first:
+                if self.pool.can_admit(1) and self.pool.admit(unit, p) is not None:
+                    continue
+                # Capacity full: left out of phys → counted as miss below.
+
+            phys = self._pool_pages(unit)
+            self.controller.on_unit_physical(unit, wanted, phys)
             self.last_wanted[unit] = wanted
         self.controller.end_step()
-        # Sync pool: demote pages the controller evicted this step.
+        # Sync pool to controller: anything not logically resident leaves GPU.
         demote: list[tuple[int, int]] = []
+        demote_set: set[tuple[int, int]] = set()
         for unit in range(self.cfg.n_units):
             after = self.controller.resident_pages(unit)
-            for page in before_res[unit] - after:
-                demote.append((unit, page))
+            for page in (before_res[unit] - after) | (self._pool_pages(unit) - after):
+                key = (unit, page)
+                if key in demote_set:
+                    continue
+                demote_set.add(key)
+                demote.append(key)
         self.transfers.end_attention(fetched_all)
         self.transfers.demote_batch(demote)
         return {
