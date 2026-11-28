@@ -420,14 +420,24 @@ def main() -> None:
     device = next(model.parameters()).device
 
     for spec in specs:
+        pending = []
+        for mode, budget in jobs:
+            key = cell_key(spec["task_id"], mode, budget)
+            prev = done.get(key)
+            if prev is not None and "error" not in prev:
+                print(f"[mask] skip {key}", flush=True)
+                continue
+            pending.append((mode, budget))
+        if not pending:
+            continue
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         input_ids = tokenizer(spec["prompt"], return_tensors="pt").input_ids.to(device)
         print(f"[mask] prefill {spec['task_id']} tokens={input_ids.shape[1]}", flush=True)
         past = chunked_prefill(model.model, input_ids, args.prefill_chunk)
-        for mode, budget in jobs:
+        for mode, budget in pending:
             key = cell_key(spec["task_id"], mode, budget)
-            if key in done and "error" not in done[key]:
-                print(f"[mask] skip {key}", flush=True)
-                continue
             print(f"[mask] {key}", flush=True)
             try:
                 row = run_cell(model, tokenizer, past, input_ids, spec, mode, budget, args)
@@ -449,9 +459,6 @@ def main() -> None:
                     f"mass={row['attention_mass_retained']:.3f}",
                     flush=True,
                 )
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            # replace prior failed attempt if any
             rows = [r for r in rows if cell_key(r["task"], r["mode"], r.get("budget")) != key]
             rows.append(row)
             done[key] = row
@@ -461,6 +468,11 @@ def main() -> None:
                 "budgets": args.budgets,
                 "rows": rows,
             })
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        del past, input_ids
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     print(f"[mask] wrote {out} ({len(rows)} rows)", flush=True)
 
 
