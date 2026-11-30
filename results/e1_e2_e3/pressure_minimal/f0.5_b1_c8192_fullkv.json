@@ -1,0 +1,17 @@
+{
+  "elapsed_time": 24.6062370130021,
+  "num_requests": 8,
+  "total_num_tokens": 52577,
+  "requests_per_second": 0.33,
+  "tokens_per_second": 2136.73,
+  "output_tokens_per_second": 41.62,
+  "sweep": {
+    "label": "f0.5_b1_c8192_fullkv",
+    "gpu_fraction": 0.5,
+    "gpu_memory_utilization": 0.575,
+    "batch_size": 1,
+    "ctx": 8192,
+    "mode": "fullkv",
+    "status": "ok"
+  }
+}

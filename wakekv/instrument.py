@@ -533,6 +533,8 @@ def run_instrumented_generation(
         compact = CompactKeyExtrema.create(page_size, n_layers, n_kv, head_dim)
 
     verify_every = os.environ.get("WAKEKV_VERIFY_QUEST", "").strip() in ("1", "true", "yes")
+    verify_atol = float(os.environ.get("WAKEKV_VERIFY_QUEST_ATOL", "5e-3"))
+    verify_rtol = float(os.environ.get("WAKEKV_VERIFY_QUEST_RTOL", "5e-2"))
 
     try:
         for step_i in range(max_new_tokens):
@@ -559,22 +561,29 @@ def run_instrumented_generation(
                     page_max_from_row(att, page_size).cpu().numpy().astype(np.float16)
                 )
             if q_capture is not None and compact is not None:
-                q_np = q_capture.queries_numpy(n_layers, n_heads, head_dim)
-                steps_query.append(q_np)
-                # Causal extrema: seal completed pages once; record open page only.
-                compact.observe(past, ctx)
-                # Numerical check: post-RoPE q·k must match model attention.
+                # Verify against live float capture *before* float16 downcast —
+                # fp16 round-trip alone can push softmax abs err above atol on
+                # long contexts (seen ~2e-2 on Mistral-7B @ 8K).
                 if step_i == 0 or verify_every:
                     for layer in range(n_layers):
+                        if layer not in q_capture.captured:
+                            raise RuntimeError(
+                                f"post-RoPE query missing for layer {layer} during verify"
+                            )
                         keys = _keys_from_past(past, layer)[:, :ctx, :]
-                        q_t = torch.from_numpy(q_np[layer].astype(np.float32))
                         verify_query_key_attention(
-                            q_t,
+                            q_capture.captured[layer].float().cpu(),
                             keys.float().cpu(),
                             att[layer].cpu(),
                             n_heads,
                             n_kv,
+                            rtol=verify_rtol,
+                            atol=verify_atol,
                         )
+                q_np = q_capture.queries_numpy(n_layers, n_heads, head_dim)
+                steps_query.append(q_np)
+                # Causal extrema: seal completed pages once; record open page only.
+                compact.observe(past, ctx)
 
             if needle_span is not None:
                 s, e = needle_span
