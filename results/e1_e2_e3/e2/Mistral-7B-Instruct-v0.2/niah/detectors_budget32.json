@@ -1,0 +1,38 @@
+{
+  "key_centroid": {
+    "page_recall": 0.65,
+    "page_precision": 0.109,
+    "mean_latency_s": 0.000917,
+    "mean_summary_bytes": 269906.0
+  },
+  "oracle_top64": {
+    "page_recall": 0.997,
+    "page_precision": 0.217,
+    "mean_latency_s": 1.64e-05,
+    "mean_summary_bytes": 0.0
+  },
+  "previous_demand": {
+    "page_recall": 0.297,
+    "page_precision": 0.048,
+    "mean_latency_s": 5.12e-05,
+    "mean_summary_bytes": 0.0
+  },
+  "previous_page_max": {
+    "page_recall": 0.776,
+    "page_precision": 0.122,
+    "mean_latency_s": 0.000158,
+    "mean_summary_bytes": 1118.0
+  },
+  "quest": {
+    "page_recall": 0.589,
+    "page_precision": 0.098,
+    "mean_latency_s": 0.00265,
+    "mean_summary_bytes": 539812.0
+  },
+  "random": {
+    "page_recall": 0.205,
+    "page_precision": 0.014,
+    "mean_latency_s": 6.17e-05,
+    "mean_summary_bytes": 0.0
+  }
+}

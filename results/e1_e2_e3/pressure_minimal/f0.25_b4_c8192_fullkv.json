@@ -1,0 +1,14 @@
+{
+  "label": "f0.25_b4_c8192_fullkv",
+  "model": "mistralai/Mistral-7B-Instruct-v0.2",
+  "gpu_fraction": 0.25,
+  "gpu_memory_utilization": 0.3875,
+  "batch_size": 4,
+  "ctx": 8192,
+  "output_len": 128,
+  "num_prompts": 8,
+  "mode": "fullkv",
+  "status": "failed",
+  "exit_code": 1,
+  "ts": 1795903687.131937
+}

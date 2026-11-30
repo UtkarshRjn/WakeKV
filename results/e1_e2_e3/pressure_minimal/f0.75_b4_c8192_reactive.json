@@ -1,0 +1,17 @@
+{
+  "elapsed_time": 21.911423277997528,
+  "num_requests": 8,
+  "total_num_tokens": 52577,
+  "requests_per_second": 0.37,
+  "tokens_per_second": 2399.52,
+  "output_tokens_per_second": 46.73,
+  "sweep": {
+    "label": "f0.75_b4_c8192_reactive",
+    "gpu_fraction": 0.75,
+    "gpu_memory_utilization": 0.7625,
+    "batch_size": 4,
+    "ctx": 8192,
+    "mode": "reactive",
+    "status": "ok"
+  }
+}
