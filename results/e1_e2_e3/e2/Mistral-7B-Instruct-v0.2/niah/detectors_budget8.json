@@ -1,38 +1,38 @@
 {
   "key_centroid": {
-    "page_recall": 0.396,
-    "page_precision": 0.655,
-    "mean_latency_s": 0.00101,
-    "mean_summary_bytes": 281543.0
+    "page_recall": 0.3786937187806678,
+    "page_precision": 0.6536861235650944,
+    "mean_latency_s": 0.0011321837372810298,
+    "mean_summary_bytes": 281418.32415966387
   },
   "oracle_top64": {
-    "page_recall": 0.57,
-    "page_precision": 0.922,
-    "mean_latency_s": 1.44e-05,
+    "page_recall": 0.5581285539969804,
+    "page_precision": 0.9327363694229862,
+    "mean_latency_s": 1.415302678806272e-05,
     "mean_summary_bytes": 0.0
   },
   "previous_demand": {
-    "page_recall": 0.393,
-    "page_precision": 0.636,
-    "mean_latency_s": 5.61e-05,
+    "page_recall": 0.38357164567748075,
+    "page_precision": 0.6385520016111913,
+    "mean_latency_s": 5.405412862227255e-05,
     "mean_summary_bytes": 0.0
   },
   "previous_page_max": {
-    "page_recall": 0.473,
-    "page_precision": 0.766,
-    "mean_latency_s": 0.00017,
-    "mean_summary_bytes": 1118.0
+    "page_recall": 0.4622056003072508,
+    "page_precision": 0.7724907453067638,
+    "mean_latency_s": 0.00018251793561959218,
+    "mean_summary_bytes": 1117.0
   },
   "quest": {
-    "page_recall": 0.295,
-    "page_precision": 0.515,
-    "mean_latency_s": 0.0029,
-    "mean_summary_bytes": 563086.0
+    "page_recall": 0.2949327202470378,
+    "page_precision": 0.5296275476336368,
+    "mean_latency_s": 0.003174472572279319,
+    "mean_summary_bytes": 562836.6483193277
   },
   "random": {
-    "page_recall": 0.023,
-    "page_precision": 0.032,
-    "mean_latency_s": 6.15e-05,
+    "page_recall": 0.021315095961064037,
+    "page_precision": 0.03292560120293777,
+    "mean_latency_s": 5.801761755821268e-05,
     "mean_summary_bytes": 0.0
   }
 }

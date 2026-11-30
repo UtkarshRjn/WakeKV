@@ -1,15 +1,14 @@
 # E1 / E2 / E3 measurement artifacts
 
-Recovered and curated results from the camera-ready experiment pass
-(2026-11-29 … 2026-11-30). Large `log.npz` / `query.npy` traces are **not**
-committed here (see the `attention-logs-v1` release); regenerate derived
-tables with the scripts under `scripts/attention/`.
+Camera-ready experiment pass (2026-11-29 … 2026-11-30). Large `log.npz` /
+`query.npy` traces stay under local `runs/` (gitignored); derived tables are
+committed here. Paper attention logs: `attention-logs-v1` release.
 
 ## E1 — GQA-aware physical residency (CPU)
 
 Budgets `8 16 32 64`; policies full / frozen / reactive (reversible LRU) /
-evict (destructive LRU). Head dim / dtype backfilled from HF configs into
-older metas (`head_dim=128`, `bfloat16`).
+evict (destructive LRU). Head dim / dtype from HF configs into older metas
+(`head_dim=128`, `bfloat16`).
 
 | Workload | Artifact |
 |---|---|
@@ -21,21 +20,19 @@ older metas (`head_dim=128`, `bfloat16`).
 ## E2 — Quest-style demand detectors (GPU)
 
 Mistral-7B-Instruct-v0.2, NIAH, context 8192, `max_new_tokens=64`,
-`--record-detector-inputs`, `WAKEKV_VERIFY_QUEST=1`.
+`--record-detector-inputs`, `WAKEKV_VERIFY_QUEST=1`,
+`WAKEKV_VERIFY_QUEST_ATOL=0.03`.
 
-**Recovered locally:** smoke bakeoff on `depth=0.5`, `seed=0` at fetch
-budgets 8 / 16 / 32 (`e2/.../detectors_budget{8,16,32}.md`).
+**Full matrix** (`depths 0.25/0.5/0.75 × seeds 0/1` = 6 trajectories),
+finished 2026-11-30 on Nautilus A100-80GB:
 
-`detectors.json` matches the C=32 smoke table.
+- `e2/Mistral-7B-Instruct-v0.2/niah/detectors_budget{8,16,32}.{md,json}`
+- `e2/e2_full.log` — run log
+- Local traces (not in git): `runs/e2_full_rerun/niah/` (~674 MB)
 
-**Not recovered:** full matrix (`depths 0.25/0.5/0.75 × seeds 0/1`) finished
-logging on the Nautilus A100 (`emptyDir`), including all six `query.npy`
-trees, but the pod was deleted before full-matrix `analyze_detectors`
-finished and before those traces were copied off-node. Re-log + re-analyze
-is required for the full-matrix detector tables.
-
-Smoke C=16 page recall (higher is better): oracle 0.91 › previous_page_max
-0.65 › key_centroid 0.48 › quest 0.44 › previous_demand 0.43 › random 0.09.
+Full-matrix C=16 page recall (higher is better): oracle **0.905** ›
+previous_page_max **0.642** › key_centroid **0.478** › quest **0.438** ›
+previous_demand **0.423** › random **0.086**.
 
 ## E3 — Masked accuracy (GPU)
 
