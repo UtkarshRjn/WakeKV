@@ -3,11 +3,19 @@
 #
 # Varies GPU memory utilization (proxy for KV pool pressure), batch size,
 # and context length, and runs the real FlexiCache throughput benchmark.
-# Results land under Results_pressure/.
+#
+# Modes (FlexiCache shim path — not WakeKVRuntime/TransferManager):
+#   fullkv   — dense attention, no FlexiCache
+#   stock    — stock FlexiCache unstable-head profile
+#   reactive — wakekv.flexicache_shim (zero dense heads, rerank every R)
+#
+# Default OUT_DIR is Results_pressure_v2 so leftover placeholder
+# ("status":"scheduled") JSON from the old stub runner cannot skip cells.
+# Resumption only skips files that look like successful benchmark outputs.
 #
 # Env:
 #   MODEL, GPU_FRACTIONS, BATCH_SIZES, CTX_LENS, OUTPUT_LEN, NUM_PROMPTS,
-#   WAKEKV_ROOT, FLEXI_ROOT, RERANK_INTERVAL
+#   WAKEKV_ROOT, FLEXI_ROOT, RERANK_INTERVAL, OUT_DIR
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,7 +31,7 @@ CTX_LENS="${CTX_LENS:-8192 16384}"
 OUTPUT_LEN="${OUTPUT_LEN:-128}"
 NUM_PROMPTS="${NUM_PROMPTS:-8}"
 RERANK_INTERVAL="${RERANK_INTERVAL:-1}"
-OUT_DIR="${OUT_DIR:-$FLEXI_ROOT/benchmarks/FlexiCache/Throughput/Results_pressure}"
+OUT_DIR="${OUT_DIR:-$FLEXI_ROOT/benchmarks/FlexiCache/Throughput/Results_pressure_v2}"
 
 source "$(detect_conda_sh)"
 conda activate "${CONDA_ENV:-FlexiCache}"
@@ -42,12 +50,46 @@ cd "$BENCH_DIR"
 echo "=== $(date) pressure sweep model=$MODEL host=$(hostname) ===" | tee -a "$OUT_DIR/sweep.log"
 nvidia-smi -L 2>/dev/null | tee -a "$OUT_DIR/sweep.log" || true
 
+is_successful_benchmark() {
+  # Skip only validated successful outputs — not placeholders or failures.
+  local path="$1"
+  python - "$path" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not p.is_file() or p.stat().st_size == 0:
+    sys.exit(1)
+try:
+    data = json.loads(p.read_text())
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+status = data.get("status")
+sweep = data.get("sweep") if isinstance(data.get("sweep"), dict) else {}
+if status in ("scheduled", "failed") or sweep.get("status") in ("scheduled", "failed"):
+    sys.exit(1)
+if sweep.get("status") == "ok" or status == "ok":
+    sys.exit(0)
+# Real FlexiCache / vLLM throughput JSON markers.
+keys = (
+    "tokens_per_second", "requests_per_second", "elapsed_time",
+    "metrics", "throughput", "total_token_throughput",
+)
+sys.exit(0 if any(k in data for k in keys) else 1)
+PY
+}
+
 run_cell() {
   local label="$1" mode="$2" frac="$3" bs="$4" ctx="$5"
   local outfile="$OUT_DIR/${label}.json"
-  if [ -s "$outfile" ]; then
+  if is_successful_benchmark "$outfile"; then
     echo ">>> SKIP (done): $outfile" | tee -a "$OUT_DIR/sweep.log"
     return 0
+  fi
+  if [ -s "$outfile" ]; then
+    echo ">>> RE-RUN (stale/failed placeholder): $outfile" | tee -a "$OUT_DIR/sweep.log"
+    rm -f "$outfile"
   fi
   # Leave headroom for weights: util ≈ fraction of remaining after a floor.
   local gpu_util

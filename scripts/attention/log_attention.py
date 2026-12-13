@@ -48,6 +48,16 @@ def main() -> None:
                     help="auto = bf16 where supported (Ampere+), else fp16 (e.g. 2080Ti). "
                          "Use float32 for bf16-native models (e.g. DeepSeek-R1-Distill) on "
                          "pre-Ampere GPUs, where fp16 overflows to NaN.")
+    ap.add_argument("--page-size", type=int, default=16,
+                    help="Page size for page_max (and Quest extrema when recording).")
+    ap.add_argument(
+        "--record-detector-inputs",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Opt-in: save post-RoPE query.npy + compact key extrema for Quest. "
+             "Use on short trajectories only. For long CoT leave off "
+             "(--no-record-detector-inputs is the default).",
+    )
     args = ap.parse_args()
 
     if args.dtype == "auto":
@@ -92,6 +102,8 @@ def main() -> None:
             needle_substring=spec.get("needle"),
             max_new_tokens=args.max_new_tokens,
             topk=args.topk,
+            page_size=args.page_size,
+            record_detector_inputs=args.record_detector_inputs and args.page_size > 0,
             meta={
                 "model": args.model,
                 "task": args.task,

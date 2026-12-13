@@ -6,6 +6,9 @@
 
 Reads n_kv_heads from meta.json when present; otherwise assumes MHA
 (n_kv_heads == n_q_heads). Writes physical_residency.md into the task dir.
+
+Matched-memory comparisons average each (policy, budget) across trajectories
+before interpolation, and also report per-trajectory win totals.
 """
 
 from __future__ import annotations
@@ -20,7 +23,12 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from wakekv.physical_residency import matched_memory_wins, simulate_physical
+from wakekv.physical_residency import (
+    average_physical_stats,
+    matched_memory_wins,
+    matched_memory_wins_per_trajectory,
+    simulate_physical,
+)
 from wakekv.residency import wanted_stream_from_log
 
 
@@ -40,6 +48,10 @@ def main() -> None:
         sys.exit(f"no runs under {task_dir}")
 
     agg: dict[tuple, list] = defaultdict(list)
+    per_traj: list[list] = []
+    # Prefer per-run meta head_dim / dtype when present; CLI is the fallback.
+    head_dim = args.head_dim
+    dtype_bytes = args.dtype_bytes
     for rd in run_dirs:
         data = np.load(rd / "log.npz")
         stream, n_units = wanted_stream_from_log(data["topk_idx"], args.page_size)
@@ -47,10 +59,21 @@ def main() -> None:
         n_q = int(data["topk_idx"].shape[2])
         meta_path = rd / "meta.json"
         n_kv = n_q
+        run_head_dim = head_dim
+        run_dtype_bytes = dtype_bytes
         if meta_path.exists():
             meta = json.loads(meta_path.read_text())
             n_kv = int(meta.get("n_kv_heads", n_q))
+            if "head_dim" in meta:
+                run_head_dim = int(meta["head_dim"])
+            if "dtype_bytes" in meta:
+                run_dtype_bytes = int(meta["dtype_bytes"])
+            elif meta.get("dtype") in ("float16", "bfloat16", "fp16", "bf16"):
+                run_dtype_bytes = 2
+            elif meta.get("dtype") in ("float32", "fp32"):
+                run_dtype_bytes = 4
         assert n_units == n_layers * n_q
+        traj_rows = []
         for policy in ("full", "frozen", "reactive", "evict"):
             budgets = [None] if policy == "full" else args.budgets
             for b in budgets:
@@ -62,39 +85,51 @@ def main() -> None:
                     policy=policy,
                     budget=b,
                     page_tokens=args.page_size,
-                    head_dim=args.head_dim,
-                    dtype_bytes=args.dtype_bytes,
+                    head_dim=run_head_dim,
+                    dtype_bytes=run_dtype_bytes,
                     unstable_frac=args.unstable_frac,
                 )
                 agg[(st.policy, st.budget)].append(st)
+                traj_rows.append(st)
+        per_traj.append(traj_rows)
 
     lines = [
         "# Physical (GQA) residency",
         "",
-        f"page_tokens={args.page_size} head_dim={args.head_dim} dtype_bytes={args.dtype_bytes}",
+        f"page_tokens={args.page_size} (head_dim/dtype from meta.json when present; "
+        f"CLI fallback head_dim={args.head_dim} dtype_bytes={args.dtype_bytes})",
+        f"trajectories={len(run_dirs)}",
         "",
         "| policy | B | miss | mean pages | peak pages | peak KV bytes | compulsory | reloads |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    flat = []
+    averaged = []
     for (pol, b), sts in sorted(agg.items(), key=lambda x: (x[0][0], x[0][1] or -1)):
-        miss = float(np.mean([s.logical.miss_rate for s in sts]))
-        mean_p = float(np.mean([s.mean_resident_pages for s in sts]))
-        peak_p = float(np.mean([s.peak_resident_pages for s in sts]))
-        peak_b = float(np.mean([s.peak_kv_bytes() for s in sts]))
-        comp = float(np.mean([s.compulsory_admissions for s in sts]))
-        rel = float(np.mean([s.reloads for s in sts]))
+        avg = average_physical_stats(sts)
+        averaged.append(avg)
         lines.append(
-            f"| {pol} | {b if b is not None else '-'} | {miss:.4f} | {mean_p:.1f} | "
-            f"{peak_p:.1f} | {peak_b:.0f} | {comp:.0f} | {rel:.0f} |"
+            f"| {pol} | {b if b is not None else '-'} | {avg.miss_rate:.6f} | "
+            f"{avg.mean_resident_pages:.1f} | {avg.peak_resident_pages:.1f} | "
+            f"{avg.peak_kv_bytes():.0f} | {avg.compulsory_admissions:.0f} | "
+            f"{avg.reloads:.0f} |"
         )
-        flat.extend(sts)
 
-    wins = matched_memory_wins(flat, "frozen", "reactive")
+    # Aggregate-then-interpolate (primary): one frontier from mean operating points.
+    wins_agg = matched_memory_wins(averaged, "frozen", "reactive")
+    # Per-trajectory frontiers, then sum outcomes (secondary check).
+    wins_traj = matched_memory_wins_per_trajectory(per_traj, "frozen", "reactive")
     lines += [
         "",
         "## Matched peak-byte reactive vs frozen",
-        f"wins={wins['wins']} ties={wins['ties']} losses={wins['losses']}",
+        "",
+        "Averaged across trajectories before interpolation "
+        f"(primary): wins={wins_agg['wins']} ties={wins_agg['ties']} "
+        f"losses={wins_agg['losses']} skipped={wins_agg['skipped']}",
+        "",
+        "Per-trajectory frontiers then summed "
+        f"(secondary): wins={wins_traj['wins']} ties={wins_traj['ties']} "
+        f"losses={wins_traj['losses']} skipped={wins_traj['skipped']} "
+        f"over {wins_traj['n_trajectories']} trajectories",
         "",
     ]
     out = task_dir / "physical_residency.md"

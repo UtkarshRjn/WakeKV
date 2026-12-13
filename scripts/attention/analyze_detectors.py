@@ -1,9 +1,22 @@
 #!/usr/bin/env python
-"""Offline bakeoff of demand detectors on synthetic or logged page stats.
+"""Offline bakeoff of demand detectors on logged page stats.
 
-When a log provides page_max and topk_idx only, temporal detectors and
-oracle are scored. Quest / centroid need query and key extrema arrays
-(``query.npy``, ``kmin.npz``, ``kmax.npz``) next to the run.
+This is a controlled offline detector study: a shared causal GPU set evolves
+from previous-step oracle demand under a fixed budget. It is not an
+end-to-end causal policy evaluation.
+
+CPU candidates are all pages in the current context (``ctx_len``), minus the
+GPU set — not the max attended index.
+
+Quest / centroid need ``query.npy`` plus compact extrema
+(``kmin_done.npz``, ``kmax_done.npz``, ``kmin_open.npy``, ``kmax_open.npy``,
+``open_page.npy``) from instrumentation with ``--record-detector-inputs``.
+
+Legacy final-only ``kmin.npz`` ``[P,D]`` and dense per-step ``[S,P,D]`` layouts
+are rejected (future leakage / unbounded host memory).
+
+Camera-ready: run Quest on a small set of short trajectories with
+``--record-detector-inputs``; use ``--no-record-detector-inputs`` for long CoT.
 
   python scripts/attention/analyze_detectors.py runs/<model>/<task> --budget 16
 """
@@ -28,6 +41,7 @@ from wakekv.demand_detector import (
     detect_random,
     score_selection,
 )
+from wakekv.instrument import load_compact_key_extrema, lookup_page_extrema
 
 
 def _wanted_pages(idx_row: np.ndarray, page_size: int) -> set[int]:
@@ -60,7 +74,10 @@ def _causal_admit(gpu: set[int], prev_wanted: set[int], budget: int) -> set[int]
 def evaluate_run(run_dir: Path, budget: int, page_size: int, seed: int = 0) -> dict:
     data = np.load(run_dir / "log.npz")
     topk_idx = data["topk_idx"]  # [S,L,H,K]
-    page_max = data["page_max"] if "page_max" in data.files else None
+    if "ctx_len" not in data.files:
+        raise ValueError(f"{run_dir}/log.npz missing ctx_len; re-log with current instrumentation")
+    ctx_len = np.asarray(data["ctx_len"])  # load once
+    page_max = np.asarray(data["page_max"]) if "page_max" in data.files else None
     steps, layers, heads, _ = topk_idx.shape
     rng = np.random.default_rng(seed)
     totals = {
@@ -70,23 +87,38 @@ def evaluate_run(run_dir: Path, budget: int, page_size: int, seed: int = 0) -> d
             "key_centroid", "quest", "oracle_top64",
         )
     }
-    has_quest = (run_dir / "kmin.npz").exists() and (run_dir / "query.npy").exists()
+
+    meta_path = run_dir / "meta.json"
+    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+    n_kv = int(meta.get("n_kv_heads", heads))
+    if heads % n_kv != 0:
+        raise ValueError(f"n_q_heads={heads} not divisible by n_kv_heads={n_kv}")
+    group = heads // n_kv
+
+    has_query = (run_dir / "query.npy").exists()
+    compact = load_compact_key_extrema(run_dir) if has_query else {}
+    has_quest = bool(has_query and compact)
+    if has_query and not compact:
+        # Fail loudly on legacy layouts that either leak futures or blow memory.
+        if (run_dir / "kmin.npz").exists():
+            raise ValueError(
+                f"{run_dir} has legacy kmin.npz; re-log with completed_plus_open "
+                "extrema (kmin_done.npz + kmin_open.npy). Dense [S,P,D] and "
+                "final-only [P,D] layouts are not supported."
+            )
     query = np.load(run_dir / "query.npy") if has_quest else None  # [S,L,H,D]
-    kmin_all = np.load(run_dir / "kmin.npz") if has_quest else None
-    kmax_all = np.load(run_dir / "kmax.npz") if (run_dir / "kmax.npz").exists() else None
 
     # Causal GPU residency: evolve with previous-step demand (LRU admit under
     # ``budget``). Never seed the resident set from the current oracle wanted.
+    # Shared residency + oracle-driven admits ⇒ offline detector study, not E2E.
     prev_wanted = [[set() for _ in range(heads)] for _ in range(layers)]
     gpu_resident = [[set() for _ in range(heads)] for _ in range(layers)]
     for t in range(steps):
+        n_pages = max(1, (int(ctx_len[t]) + page_size - 1) // page_size)
+        all_pages = set(range(n_pages))
         for layer in range(layers):
             for head in range(heads):
                 wanted = _wanted_pages(topk_idx[t, layer, head], page_size)
-                idx_row = topk_idx[t, layer, head]
-                valid = idx_row[idx_row >= 0]
-                n_pages = int(np.max(valid // page_size)) + 1 if valid.size else 0
-                all_pages = set(range(n_pages))
                 gpu = gpu_resident[layer][head]
                 cpu = all_pages - gpu
                 if not cpu:
@@ -103,12 +135,16 @@ def evaluate_run(run_dir: Path, budget: int, page_size: int, seed: int = 0) -> d
                     )
                 if has_quest and query is not None and t < query.shape[0]:
                     q = query[t, layer, head]
-                    key = f"l{layer}_h{head}"
-                    if kmin_all is not None and key in kmin_all.files:
-                        # kmin arrays stored as [P, D] dense
-                        kmin = {p: kmin_all[key][p] for p in cpu if p < kmin_all[key].shape[0]}
-                        kmax = {p: kmax_all[key][p] for p in cpu if p < kmax_all[key].shape[0]}
-                        cents = {p: 0.5 * (kmin[p] + kmax[p]) for p in kmin if p in kmax}
+                    kv = head // group
+                    kmin: dict[int, np.ndarray] = {}
+                    kmax: dict[int, np.ndarray] = {}
+                    for p in cpu:
+                        pair = lookup_page_extrema(compact, t, layer, kv, p)
+                        if pair is None:
+                            continue
+                        kmin[p], kmax[p] = pair
+                    if kmin:
+                        cents = {p: 0.5 * (kmin[p] + kmax[p]) for p in kmin}
                         results.append(detect_quest(q, kmin, kmax, cpu, budget))
                         results.append(detect_centroid(q, cents, cpu, budget))
                 for det in results:

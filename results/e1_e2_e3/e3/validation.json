@@ -1,0 +1,123 @@
+{
+  "artifact": "/Users/utkarshranjan/Documents/UCSD/research/WakeKV/runs/nautilus_masked/masked_accuracy.json",
+  "n_rows": 156,
+  "n_ok": 156,
+  "n_failed": 0,
+  "config": {
+    "model": "mistralai/Mistral-7B-Instruct-v0.2",
+    "niah_context_tokens": 1024,
+    "budgets": [
+      8,
+      16,
+      32,
+      64
+    ]
+  },
+  "rerun": {
+    "reason": "original max_new_tokens=32 truncated NIAH UUIDs under full-KV",
+    "max_new_tokens": 64,
+    "math_tokens": 512,
+    "multiturn_tokens": 128,
+    "niah_context_tokens": 1024
+  },
+  "by_kind": {
+    "niah": {
+      "full": {
+        "n": 6,
+        "correct_frac": 1.0,
+        "mass": 0.9805334447931516,
+        "miss": 0.0,
+        "mean_resident_pages": 51220.98796296296
+      },
+      "frozen": {
+        "n": 24,
+        "correct_frac": 1.0,
+        "mass": 0.526393559931816,
+        "miss": 0.6491828078755305,
+        "mean_resident_pages": 15861.868882275132
+      },
+      "evict": {
+        "n": 24,
+        "correct_frac": 1.0,
+        "mass": 0.5615586448161182,
+        "miss": 0.3675308854871184,
+        "mean_resident_pages": 26335.808234126984
+      },
+      "reactive": {
+        "n": 24,
+        "correct_frac": 1.0,
+        "mass": 0.7220278355912086,
+        "miss": 0.28239501895116265,
+        "mean_resident_pages": 26335.808234126984
+      }
+    },
+    "math": {
+      "full": {
+        "n": 5,
+        "correct_frac": 0.0,
+        "mass": 0.9999052745529852,
+        "miss": 0.0,
+        "mean_resident_pages": 23077.34599722289
+      },
+      "frozen": {
+        "n": 20,
+        "correct_frac": 0.0,
+        "mass": 0.8790389455880313,
+        "miss": 0.17359892489146714,
+        "mean_resident_pages": 16948.506780109838
+      },
+      "evict": {
+        "n": 20,
+        "correct_frac": 0.0,
+        "mass": 0.7950709516723907,
+        "miss": 0.17634054026707724,
+        "mean_resident_pages": 16391.562891532485
+      },
+      "reactive": {
+        "n": 20,
+        "correct_frac": 0.0,
+        "mass": 0.8482404249922909,
+        "miss": 0.1680642798679565,
+        "mean_resident_pages": 16391.562891532485
+      }
+    },
+    "multiturn": {
+      "full": {
+        "n": 1,
+        "correct_frac": 1.0,
+        "mass": 0.9978873043603198,
+        "miss": 0.0,
+        "mean_resident_pages": 30484.0
+      },
+      "frozen": {
+        "n": 4,
+        "correct_frac": 1.0,
+        "mass": 0.7458594634279975,
+        "miss": 0.3600682422225798,
+        "mean_resident_pages": 18683.53125
+      },
+      "evict": {
+        "n": 4,
+        "correct_frac": 1.0,
+        "mass": 0.688869738852444,
+        "miss": 0.26511684947648734,
+        "mean_resident_pages": 21317.96875
+      },
+      "reactive": {
+        "n": 4,
+        "correct_frac": 1.0,
+        "mass": 0.7657741319057014,
+        "miss": 0.23197343114913233,
+        "mean_resident_pages": 21317.96875
+      }
+    }
+  },
+  "verdict": {
+    "rows_complete": true,
+    "mass_miss_residency_sane": true,
+    "niah_accuracy_usable": true,
+    "multiturn_accuracy_usable": true,
+    "math_accuracy_usable": false,
+    "notes": "NIAH full-KV 6/6 correct after raising max_new_tokens to 64; all NIAH policy cells also 100% correct at this short context. Mass\u2191/miss\u2193 with budget; reactive retains more mass than frozen at matched B. Math remains 0/5 under full-KV: grader extract_math_answer misses unboxed tuple/expression answers (e.g. (3, \u03c0/2) vs \\left(3,\\frac{\\pi}{2}\\right)) and some gens still hit the 512-token cap. Multiturn 100% across policies. Experiment complete for NIAH+multiturn accuracy and all mass/miss/residency claims; math accuracy not usable for policy comparison without grader fixes."
+  }
+}
